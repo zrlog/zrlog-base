@@ -62,22 +62,50 @@ public class CacheRefreshService {
                 || StringUtils.isEmpty(site.getHost());
     }
 
+    public void invalidatePublicPages() {
+        for (StaticSitePlugin site : staticSites.get()) {
+            if (site.getType() == StaticSiteType.BLOG) site.invalidatePublicPages();
+        }
+    }
+
     public void updateCache(
             boolean async, HttpRequest request, List<StaticSiteType> staticSiteTypeList) {
         try {
             if (async) {
-                BaseDataInitVO initVO = cacheService.refreshInitData();
-                ThreadUtils.start(
-                        () -> {
-                            refreshPluginCacheData(
-                                    initVO.getVersion() + "", request, staticSiteTypeList);
-                        });
+                updateCacheAsync(request, staticSiteTypeList)
+                        .whenComplete(
+                                (generated, error) -> {
+                                    if (error != null)
+                                        LOGGER.log(Level.SEVERE, "Refresh cache error", error);
+                                });
             } else {
                 updateCacheSynchronouslyOrThrow(request, staticSiteTypeList);
             }
         } catch (Exception e) {
             LOGGER.log(Level.SEVERE, "Refresh cache error ", e);
         }
+    }
+
+    /** Refresh public data now, then report whether any static pages were generated. */
+    public CompletableFuture<Boolean> updateCacheAsync(
+            HttpRequest request, List<StaticSiteType> types) {
+        CompletableFuture<Boolean> completion = new CompletableFuture<>();
+        try {
+            BaseDataInitVO data = cacheService.refreshInitData();
+            ThreadUtils.start(
+                    () -> {
+                        try {
+                            completion.complete(
+                                    refreshPluginCacheData(data.getVersion() + "", request, types));
+                        } catch (Throwable error) {
+                            completion.completeExceptionally(error);
+                            if (error instanceof Error) throw (Error) error;
+                        }
+                    });
+        } catch (RuntimeException error) {
+            completion.completeExceptionally(error);
+        }
+        return completion;
     }
 
     /**
@@ -169,7 +197,11 @@ public class CacheRefreshService {
         String version = staticSitePlugin.getSiteVersion();
         notifyPluginUpdateCache(version, request);
         for (; ; ) {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
             if (staticSitePlugin.isSynchronized(request.getScheme())) {
+                if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+                if (!version.equals(staticSitePlugin.getSiteVersion()))
+                    throw new IllegalStateException("Static site version changed during delivery");
                 try {
                     websites.get().updateByKV(staticSitePlugin.getDbCacheKey(), version);
                 } catch (SQLException e) {
@@ -183,6 +215,7 @@ public class CacheRefreshService {
             try {
                 Thread.sleep(1000);
             } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
                 throw new RuntimeException(e);
             }
         }
@@ -207,7 +240,12 @@ public class CacheRefreshService {
                                             staticSitePlugin -> {
                                                 return CompletableFuture.runAsync(
                                                         () -> {
-                                                            staticSitePlugin.start();
+                                                            if (!staticSitePlugin.start())
+                                                                throw new IllegalStateException(
+                                                                        "Static generation rejected");
+                                                            if (Thread.currentThread()
+                                                                    .isInterrupted())
+                                                                throw new CancellationException();
                                                             notifyPluginUpdateCache(
                                                                     staticSitePlugin
                                                                             .getSiteVersion(),
@@ -220,18 +258,19 @@ public class CacheRefreshService {
                                     .toArray(CompletableFuture[]::new))
                     .get(getSyncTimeout(), TimeUnit.SECONDS);
             return true;
-        } catch (ExecutionException | InterruptedException | TimeoutException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        } catch (ExecutionException | TimeoutException e) {
             throw new RuntimeException(e);
         } finally {
-            executorService.shutdown();
+            executorService.shutdownNow();
         }
     }
 
-    private void refreshPluginCacheData(
+    private boolean refreshPluginCacheData(
             String cacheVersion, HttpRequest request, List<StaticSiteType> staticSiteTypeList) {
         notifyPluginUpdateCache(cacheVersion, request);
-        if (!isStaticSiteDisabled()) {
-            refreshStaticSiteCache(request, staticSiteTypeList);
-        }
+        return !isStaticSiteDisabled() && refreshStaticSiteCache(request, staticSiteTypeList);
     }
 }

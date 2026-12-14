@@ -257,7 +257,7 @@ public class LogRepository extends BaseRepository<Log, Long> implements Serializ
     }
 
     public long getVisitorCount() {
-        return countVisitorArticles(VISITOR_FROM, new Object[] {false, false});
+        return countArticles(VISITOR_FROM, new Object[] {false, false});
     }
 
     public List<HotLogBasicInfoEntry> findRecentBasic(long limit) {
@@ -289,9 +289,9 @@ public class LogRepository extends BaseRepository<Log, Long> implements Serializ
         }
     }
 
-    private long countVisitorArticles(String from, Object[] params) {
+    private long countArticles(String from, Object[] params) {
         try {
-            // Retain the joins: articles with a missing author/category were never public rows.
+            // Retain the joins so a missing author or category excludes the same rows.
             return ((Number) queryFirstObj("select count(*)" + from, params)).longValue();
         } catch (SQLException e) {
             throw new DAOException(e);
@@ -301,18 +301,26 @@ public class LogRepository extends BaseRepository<Log, Long> implements Serializ
     private PageData<ArticleBasicDTO> queryVisitorPage(
             PageRequest page, String filter, Object[] params, boolean sticky) {
         String from = VISITOR_FROM + filter;
+        return queryArticlePage(
+                page, from, params, () -> queryVisitorRows(page, from, params, sticky));
+    }
+
+    protected PageData<ArticleBasicDTO> queryArticlePage(
+            PageRequest page,
+            String from,
+            Object[] params,
+            java.util.function.Supplier<List<ArticleBasicDTO>> loadRows) {
         PageData<ArticleBasicDTO> data = new PageData<>();
         if (page.getSize() <= 0) {
-            data.setTotalElements(countVisitorArticles(from, params));
+            data.setTotalElements(countArticles(from, params));
+            data.setRows(new ArrayList<>());
         } else {
             ExecutorService executor = ThreadUtils.newFixedThreadPool(2);
             try {
                 CompletableFuture<Long> total =
-                        CompletableFuture.supplyAsync(
-                                () -> countVisitorArticles(from, params), executor);
+                        CompletableFuture.supplyAsync(() -> countArticles(from, params), executor);
                 CompletableFuture<List<ArticleBasicDTO>> rows =
-                        CompletableFuture.supplyAsync(
-                                () -> queryVisitorRows(page, from, params, sticky), executor);
+                        CompletableFuture.supplyAsync(loadRows, executor);
                 CompletableFuture.allOf(total, rows).join();
                 data.setTotalElements(total.join());
                 data.setRows(rows.join());

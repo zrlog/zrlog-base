@@ -114,7 +114,7 @@ public class DbUpgradeServiceDatabaseTest {
             assertEquals(
                     7L, ((Number) db.scalar("select sticky from log where logId=1")).longValue());
             assertEquals(
-                    "33",
+                    String.valueOf(UpgradeVersionHandler.SQL_VERSION),
                     db.scalar(
                             "select value from website where name=?",
                             CacheService.ZRLOG_SQL_VERSION_KEY));
@@ -123,10 +123,128 @@ public class DbUpgradeServiceDatabaseTest {
             upgradeService(db.dataSource(), 32).tryDoUpgrade();
             assertEquals(4L, ((Number) db.scalar(indexCount)).longValue());
             assertEquals(
-                    "33",
+                    String.valueOf(UpgradeVersionHandler.SQL_VERSION),
                     db.scalar(
                             "select value from website where name=?",
                             CacheService.ZRLOG_SQL_VERSION_KEY));
+        }
+    }
+
+    @Test
+    public void sqliteTokenIdConflictPreservesBothRowsAndAllowsRetry() throws Exception {
+        if (databaseType != DatabaseType.SQLITE) return;
+        verifyTokenConflictAndRetry(33);
+        verifyTokenConflictAndRetry(34);
+    }
+
+    private void verifyTokenConflictAndRetry(int version) throws Exception {
+        try (ZrLogTestDatabase db = ZrLogTestDatabase.open(databaseType)) {
+            db.update("drop index if exists user_access_token_identifier");
+            db.putWebsite(CacheService.ZRLOG_SQL_VERSION_KEY, String.valueOf(version));
+            String insert =
+                    "insert into user_access_token(id,userId,name,tokenHash,scope,resource,authVersion,expiresAt,revoked) values('same',1,'fixture',?,'read','fixture',0,1,0)";
+            db.update(insert, "first");
+            db.update(insert, "second");
+            assertThrows(
+                    IllegalStateException.class,
+                    () -> upgradeService(db.dataSource(), version).tryDoUpgrade());
+            assertEquals(
+                    String.valueOf(version),
+                    db.scalar(
+                            "select value from website where name=?",
+                            CacheService.ZRLOG_SQL_VERSION_KEY));
+            assertEquals(
+                    2L,
+                    ((Number) db.scalar("select count(*) from user_access_token where id='same'"))
+                            .longValue());
+            db.update("update user_access_token set id='other' where tokenHash='second'");
+            upgradeService(db.dataSource(), version).tryDoUpgrade();
+            assertEquals(
+                    String.valueOf(UpgradeVersionHandler.SQL_VERSION),
+                    db.scalar(
+                            "select value from website where name=?",
+                            CacheService.ZRLOG_SQL_VERSION_KEY));
+            assertThrows(SQLException.class, () -> db.update(insert, "third"));
+        }
+    }
+
+    @Test
+    public void publicationReceiptMigrationKeepsDraftAndEnforcesPerAccountIdempotency()
+            throws Exception {
+        try (ZrLogTestDatabase db = ZrLogTestDatabase.open(databaseType)) {
+            db.update("drop table if exists log_publication");
+            db.update(
+                    "insert into log_draft(log_id,user_id,base_version,draft_json) values(1,1,7,'{}')");
+            db.putWebsite(CacheService.ZRLOG_SQL_VERSION_KEY, "34");
+            upgradeService(db.dataSource(), 34).tryDoUpgrade();
+            String insert =
+                    "insert into log_publication(user_id,publish_id,state,started_at) values(?,'same','saving',123)";
+            db.update(insert, 1);
+            db.update(insert, 2);
+            assertThrows(SQLException.class, () -> db.update(insert, 1));
+            db.putWebsite(CacheService.ZRLOG_SQL_VERSION_KEY, "34");
+            upgradeService(db.dataSource(), 34).tryDoUpgrade();
+            assertEquals(
+                    "35",
+                    db.scalar(
+                            "select value from website where name=?",
+                            CacheService.ZRLOG_SQL_VERSION_KEY));
+            assertEquals(
+                    2, ((Number) db.scalar("select count(*) from log_publication")).intValue());
+            assertEquals(
+                    "{}",
+                    db.scalar("select draft_json from log_draft where log_id=1 and user_id=1"));
+        }
+    }
+
+    @Test
+    public void articleDraftMigrationPreservesLiveContentAndResumesWithoutLosingDrafts()
+            throws Exception {
+        try (ZrLogTestDatabase db = ZrLogTestDatabase.open(databaseType)) {
+            db.update("drop table if exists log_draft");
+            db.update(
+                    "insert into log(logId,content,version,rubbish) values(1,'Published',7,false)");
+            db.update(
+                    "insert into log_version(log_id,article_version,from_version,patch_json) values(1,7,6,'{}')");
+            db.putWebsite(CacheService.ZRLOG_SQL_VERSION_KEY, "33");
+            upgradeService(db.dataSource(), 33).tryDoUpgrade();
+            assertEquals(0L, ((Number) db.scalar("select count(*) from log_draft")).longValue());
+
+            String insert =
+                    "insert into log_draft(log_id,user_id,base_version,draft_json) values(?,?,?,?)";
+            String draft = "{\"title\":\"Revision\"}";
+            db.update(insert, 1, 1, 7, draft);
+            db.update(insert, 1, 2, 7, "{}");
+            db.update(insert, 2, 1, 0, "{}");
+            assertThrows(SQLException.class, () -> db.update(insert, 1, 1, 8, "{}"));
+            db.update(
+                    "update log_draft set version=version+1 where log_id=1 and user_id=1 and version=0");
+
+            // The DDL may have committed before the version marker was persisted.
+            db.putWebsite(CacheService.ZRLOG_SQL_VERSION_KEY, "33");
+            upgradeService(db.dataSource(), 33).tryDoUpgrade();
+            assertEquals(
+                    String.valueOf(UpgradeVersionHandler.SQL_VERSION),
+                    db.scalar(
+                            "select value from website where name=?",
+                            CacheService.ZRLOG_SQL_VERSION_KEY));
+            assertEquals(3L, ((Number) db.scalar("select count(*) from log_draft")).longValue());
+            assertEquals(
+                    draft,
+                    db.scalar(
+                            "select draft_json from log_draft where id>0 and log_id=1 and user_id=1 and base_version=7 and version=1"));
+            assertEquals(
+                    "{}",
+                    db.scalar(
+                            "select draft_json from log_draft where log_id=1 and user_id=2 and version=0"));
+            assertEquals(
+                    "Published",
+                    db.scalar(
+                            "select content from log where logId=1 and version=7 and rubbish=false"));
+            assertEquals(
+                    "{}",
+                    db.scalar(
+                            "select patch_json from log_version where log_id=1 and article_version=7 and from_version=6"));
         }
     }
 
@@ -205,8 +323,9 @@ public class DbUpgradeServiceDatabaseTest {
                                 + "insert into website(name,value) values('mysql-migration','applied');",
                         30);
         // This fixture advertises MySQL while executing on SQLite: isolate the dialect test's SQL.
-        writeUpgradeSql(folder, "-- schema already installed by the fixture", 32);
-        writeUpgradeSql(folder, "-- schema already installed by the fixture", 33);
+        for (int version = 32; version <= UpgradeVersionHandler.SQL_VERSION; version++) {
+            writeUpgradeSql(folder, "-- schema already installed by the fixture", version);
+        }
         try {
             System.setProperty("sws.conf.path", folder.getAbsolutePath());
             for (String jdbcUrl :

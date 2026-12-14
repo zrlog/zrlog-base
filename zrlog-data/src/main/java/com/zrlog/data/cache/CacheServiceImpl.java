@@ -46,6 +46,8 @@ public class CacheServiceImpl implements CacheService {
     private final BaseDataDbService baseData;
     private final WebsiteCacheService websiteCache;
     private volatile BaseDataInitVO cacheInit;
+    // A persisted startup snapshot has no proof it postdates a withdrawal.
+    private volatile String cachedVisibility = "";
 
     @Inject
     public CacheServiceImpl(
@@ -107,6 +109,32 @@ public class CacheServiceImpl implements CacheService {
         return getInitData(true);
     }
 
+    private String readVisibility() {
+        try {
+            return ArticleVisibility.read(websites.get());
+        } catch (SQLException e) {
+            throw new DAOException(e);
+        }
+    }
+
+    @Override
+    public String ensurePublicVisibility() {
+        if (!installed.getAsBoolean()) return "";
+        String current = readVisibility();
+        if (!current.equals(cachedVisibility)) {
+            synchronized (this) {
+                if (!current.equals(cachedVisibility)) {
+                    refreshInitData();
+                    current = readVisibility();
+                    if (!current.equals(cachedVisibility))
+                        throw new IllegalStateException(
+                                "Article visibility changed during refresh");
+                }
+            }
+        }
+        return current;
+    }
+
     private BaseDataInitVO getInitData(boolean cleanAble) {
         long expectVersion = getUpdateVersion(cleanAble);
         if (!cleanAble && Objects.nonNull(cacheInit)) {
@@ -130,8 +158,11 @@ public class CacheServiceImpl implements CacheService {
             long start = System.currentTimeMillis();
             ExecutorService executor = ThreadUtils.newFixedThreadPool(10);
             try {
-                cacheInit = baseData.queryCacheInit(executor);
-                cacheInit.setVersion(expectVersion);
+                String visibility = readVisibility();
+                BaseDataInitVO refreshed = baseData.queryCacheInit(executor);
+                refreshed.setVersion(expectVersion);
+                cacheInit = refreshed;
+                cachedVisibility = visibility;
                 if (!websiteCache.putJson(CACHE_KEY, cacheInit)) {
                     LOGGER.severe("Save base data cache failed");
                 }

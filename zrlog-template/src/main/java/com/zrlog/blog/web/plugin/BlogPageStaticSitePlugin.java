@@ -41,12 +41,52 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     private final ExecutorService executorService = Executors.newFixedThreadPool(4);
     private final List<File> cacheFiles = new CopyOnWriteArrayList<>();
     private final String favicon = "/favicon.ico";
+    private final java.util.concurrent.atomic.AtomicLong visibility =
+            new java.util.concurrent.atomic.AtomicLong();
+    private volatile long renderedVisibility;
+    private final Supplier<String> sharedVisibility;
+    private volatile String renderedRevision;
+    private volatile java.util.Set<java.nio.file.Path> published = java.util.Set.of();
+
+    @Override
+    public java.util.Set<java.nio.file.Path> publishedPages() {
+        return published;
+    }
+
+    @Override
+    public void publishedPages(java.util.Set<java.nio.file.Path> pages) {
+        published = pages;
+    }
+
+    @Override
+    public void invalidatePublicPages() {
+        visibility.incrementAndGet();
+    }
+
+    public boolean canServeCache() {
+        return canServeCache(sharedVisibility.get());
+    }
+
+    public boolean canServeCache(String revision) {
+        return renderedVisibility == visibility.get() && Objects.equals(renderedRevision, revision);
+    }
 
     public BlogPageStaticSitePlugin(
             StaticSiteRenderer renderer,
             Supplier<PublicWebSiteInfo> site,
             String contextPath,
             Supplier<FaviconBase64DTO> faviconSource) {
+        this(renderer, site, contextPath, faviconSource, () -> "");
+    }
+
+    public BlogPageStaticSitePlugin(
+            StaticSiteRenderer renderer,
+            Supplier<PublicWebSiteInfo> site,
+            String contextPath,
+            Supplier<FaviconBase64DTO> faviconSource,
+            Supplier<String> sharedVisibility) {
+        this.sharedVisibility = Objects.requireNonNull(sharedVisibility);
+        this.renderedRevision = "";
         this.renderer = Objects.requireNonNull(renderer);
         this.faviconSource = Objects.requireNonNull(faviconSource);
         this.site = Objects.requireNonNull(site);
@@ -198,9 +238,11 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     }
 
     private void doGenerator() {
+        long generation = visibility.get();
         if (isDisabled()) {
             return;
         }
+        String revision = sharedVisibility.get();
         PublicWebSiteInfo webSite = site.get();
         refreshFavicon();
         handleRobotsTxt(webSite);
@@ -216,6 +258,8 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
                 new ByteArrayInputStream(("/* " + notFindFile() + " 404").getBytes()),
                 "/_redirects");
         doFetch(renderer);
+        renderedRevision = revision;
+        renderedVisibility = generation;
     }
 
     @Override
@@ -238,6 +282,8 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
         try {
             budget.check();
             if (isDisabled()) return true;
+            long generation = visibility.get();
+            String revision = sharedVisibility.get();
             cacheFiles.clear();
             PublicWebSiteInfo webSite = site.get();
             FaviconBase64DTO icon = faviconSource.get();
@@ -272,6 +318,8 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
                     "/_redirects",
                     budget);
             doFetchWithinBudget(renderer, budget);
+            renderedRevision = revision;
+            renderedVisibility = generation;
             return true;
         } finally {
             lock.unlock();

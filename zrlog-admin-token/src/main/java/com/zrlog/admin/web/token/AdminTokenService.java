@@ -249,7 +249,7 @@ public class AdminTokenService implements TokenService {
             if (ADMIN_TOKEN_KEY_IN_COOKIE.equals(cookie.getName())) {
                 cookie.setValue("");
                 cookie.setExpireDate(new Date(0));
-                cookie.setPath("/");
+                cookie.setPath(WebTools.getHomeUrl(request));
                 cookie.setHttpOnly(true);
                 response.addCookie(cookie);
             }

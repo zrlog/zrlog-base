@@ -503,6 +503,36 @@ public class AdminTokenServiceTest {
     }
 
     @Test
+    public void logoutExpiresTheCookieAtTheSameSitePathAsLogin() throws Exception {
+        installed = true;
+        var service = testService(30);
+        for (String context : new String[] {"", "/sub", "/blogs/team"}) {
+            CapturedResponse login = new CapturedResponse();
+            service.setAdminToken(
+                    7,
+                    "secret-key",
+                    "session-id",
+                    "http",
+                    request(context, new HashMap<>(), new Cookie[0], new HashMap<>()),
+                    login.response());
+            Cookie issued = login.cookies.get(0);
+            Cookie sent = new Cookie();
+            sent.setName(issued.getName());
+            sent.setValue(issued.getValue());
+            CapturedResponse logout = new CapturedResponse();
+            service.removeAdminToken(
+                    request(context, new HashMap<>(), new Cookie[] {sent}, new HashMap<>()),
+                    logout.response());
+            Cookie expired = logout.cookies.get(0);
+            assertEquals(context + "/", issued.getPath());
+            assertEquals(issued.getPath(), expired.getPath());
+            assertEquals("", expired.getValue());
+            assertEquals(0L, expired.getExpireDate().getTime());
+            assertTrue(expired.isHttpOnly());
+        }
+    }
+
+    @Test
     public void shouldRemoveAdminTokenCookieAndRedirectToLoginWhenRefererMissing() {
         CapturedResponse capturedResponse = new CapturedResponse();
         Cookie cookie = new Cookie();

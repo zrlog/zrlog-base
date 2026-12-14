@@ -1240,6 +1240,90 @@ public class ServiceUtilityFallbackTest {
     }
 
     @Test
+    public void cancelledStaticDeliveryStopsItsPoller() throws Exception {
+        var entered = new java.util.concurrent.CountDownLatch(1);
+        var exited = new java.util.concurrent.CountDownLatch(1);
+        var site =
+                new FakeStaticSitePlugin() {
+                    @Override
+                    public boolean isSynchronized(String scheme) {
+                        entered.countDown();
+                        try {
+                            Thread.sleep(8000);
+                        } catch (InterruptedException interrupted) {
+                            Thread.currentThread().interrupt();
+                        } finally {
+                            exited.countDown();
+                        }
+                        return true;
+                    }
+                };
+        var service =
+                new com.zrlog.business.service.CacheRefreshService(
+                        new FakeCacheService(0L),
+                        () -> null,
+                        () -> Collections.singletonList(site),
+                        () -> {
+                            throw new AssertionError(
+                                    "Cancelled delivery cannot update the version");
+                        });
+        var request = request("https");
+        var interrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread caller =
+                new Thread(
+                        () -> {
+                            try {
+                                service.refreshStaticSiteCache(
+                                        request, Collections.singletonList(StaticSiteType.BLOG));
+                            } catch (RuntimeException error) {
+                                interrupted.set(
+                                        Thread.currentThread().isInterrupted()
+                                                && error.getCause()
+                                                        instanceof InterruptedException);
+                            }
+                        });
+        caller.start();
+        try {
+            assertTrue(entered.await(3, java.util.concurrent.TimeUnit.SECONDS));
+        } finally {
+            caller.interrupt();
+            caller.join(3000);
+        }
+        assertTrue(interrupted.get());
+        assertTrue(exited.await(2, java.util.concurrent.TimeUnit.SECONDS));
+    }
+
+    @Test
+    public void rejectedGenerationCannotReportStaticRefreshSuccess() {
+        var site =
+                new FakeStaticSitePlugin() {
+                    @Override
+                    public boolean start() {
+                        return false;
+                    }
+
+                    @Override
+                    public boolean isSynchronized(String scheme) {
+                        throw new AssertionError("unexpected sync");
+                    }
+                };
+        var service =
+                new com.zrlog.business.service.CacheRefreshService(
+                        new FakeCacheService(0L),
+                        () -> null,
+                        () -> Collections.singletonList(site),
+                        () -> new WebSiteRepository(queryDataSource));
+        var failure =
+                assertThrows(
+                        RuntimeException.class,
+                        () ->
+                                service.refreshStaticSiteCache(
+                                        request("https"),
+                                        Collections.singletonList(StaticSiteType.BLOG)));
+        assertTrue(failure.getCause().getCause() instanceof IllegalStateException);
+    }
+
+    @Test
     public void shouldRefreshStaticSiteCacheWithPluginCoreNotification() throws Exception {
         DataSourceWrapper previousDataSource = setQueryDataSource(null);
         FakeQueryRunner queryRunner = new FakeQueryRunner();

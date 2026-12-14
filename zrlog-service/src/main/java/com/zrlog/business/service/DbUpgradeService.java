@@ -180,6 +180,7 @@ public class DbUpgradeService implements AutoCloseable {
                 // Another instance may have completed migration since this instance read the cache.
                 long version = storedSqlVersion();
                 LOGGER.info("Db " + dbName + " connect success");
+                boolean versionRowWritten = false;
                 for (Map.Entry<Integer, List<String>> entry : getExecSqlList(version)) {
                     for (String sql : entry.getValue()) {
                         checkRunning();
@@ -203,6 +204,13 @@ public class DbUpgradeService implements AutoCloseable {
                     if (entry.getKey() == 31) {
                         new V31EntityMetadataUpgrade(dataSource, () -> cancelled).run();
                     }
+                    // Early v34 builds still lacked the SQLite string primary key lost in v29.
+                    if ((entry.getKey() == 34 || (version == 34 && entry.getKey() == 35))
+                            && usesSqliteDialect()) {
+                        checkRunning();
+                        dao.execute(
+                                "CREATE UNIQUE INDEX IF NOT EXISTS user_access_token_identifier ON user_access_token(id)");
+                    }
                     checkRunning();
                     UpgradeVersionHandler handler =
                             UpgradeVersionHandlerHelpers.getUpgradeVersionHandler(entry.getKey());
@@ -212,10 +220,11 @@ public class DbUpgradeService implements AutoCloseable {
                     // Bootstrap SQL must work before the Entity metadata columns exist.
                     checkRunning();
                     boolean versionRowExists =
-                            dao.queryFirstObj(
-                                            "SELECT 1 FROM website WHERE name=? LIMIT 1",
-                                            CacheService.ZRLOG_SQL_VERSION_KEY)
-                                    != null;
+                            versionRowWritten
+                                    || dao.queryFirstObj(
+                                                    "SELECT 1 FROM website WHERE name=? LIMIT 1",
+                                                    CacheService.ZRLOG_SQL_VERSION_KEY)
+                                            != null;
                     checkRunning();
                     if (!versionRowExists) {
                         dao.execute(
@@ -228,6 +237,7 @@ public class DbUpgradeService implements AutoCloseable {
                                 entry.getKey().toString(),
                                 CacheService.ZRLOG_SQL_VERSION_KEY);
                     }
+                    versionRowWritten = true;
                 }
             }
         } catch (Exception e) {

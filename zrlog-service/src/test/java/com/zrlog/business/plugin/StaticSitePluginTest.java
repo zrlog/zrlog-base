@@ -401,6 +401,40 @@ public class StaticSitePluginTest {
     }
 
     @Test
+    public void failedBatchInstallRestoresOldPagesAndRemovesPartialAdditions() throws Exception {
+        TestStaticSitePlugin plugin = new TestStaticSitePlugin();
+        withSite(
+                plugin,
+                true,
+                "blog.example.com",
+                () -> {
+                    File oldPage = plugin.getCacheFile("/previous.html");
+                    File newPage = plugin.getCacheFile("/first-publication.html");
+                    File blocked = plugin.getCacheFile("/blocked.html");
+                    Files.createDirectories(blocked.toPath());
+                    Files.writeString(oldPage.toPath(), "original");
+                    try (var batch = new StaticPageBatch(plugin)) {
+                        Files.writeString(batch.stage(oldPage).toPath(), "replacement");
+                        Files.writeString(batch.stage(newPage).toPath(), "uncommitted");
+                        Files.writeString(batch.stage(blocked).toPath(), "blocked");
+                        assertThrows(java.io.IOException.class, () -> batch.install(null));
+                        assertEquals("replacement", Files.readString(oldPage.toPath()));
+                    }
+                    assertEquals("original", Files.readString(oldPage.toPath()));
+                    assertFalse(newPage.exists());
+                    assertTrue(blocked.isDirectory());
+                    try (var paths = Files.list(oldPage.getParentFile().toPath())) {
+                        assertFalse(
+                                paths.anyMatch(
+                                        path ->
+                                                path.getFileName()
+                                                        .toString()
+                                                        .startsWith(".render-")));
+                    }
+                });
+    }
+
+    @Test
     public void shouldMarkMissingGeneratedFileForRefetch() throws Exception {
         TestStaticSitePlugin plugin = new TestStaticSitePlugin();
         plugin.handleStatusPageMap.put("/missing.html", StaticSitePlugin.HandleState.NEW);
@@ -414,16 +448,46 @@ public class StaticSitePluginTest {
                     ApplicationContext applicationContext = new ApplicationContext(serverConfig);
                     applicationContext.init();
 
-                    plugin.doFetch(
+                    File marker = plugin.getCacheFile(plugin.getVersionFileName());
+                    Files.createDirectories(marker.toPath().getParent());
+                    Files.writeString(marker.toPath(), "previous");
+                    var renderer =
                             new StaticSiteRenderer(
                                     new com.hibegin.http.server.config.RequestConfig(),
                                     new com.hibegin.http.server.config.ResponseConfig(),
-                                    applicationContext));
+                                    applicationContext);
+                    assertThrows(IllegalStateException.class, () -> plugin.doFetch(renderer));
+                    assertEquals("previous", Files.readString(marker.toPath()));
 
                     assertEquals(
                             StaticSitePlugin.HandleState.RE_FETCH,
                             plugin.handleStatusPageMap.get("/missing.html"));
                     assertFalse(plugin.getCacheFile("/missing.html").exists());
+                });
+    }
+
+    @Test
+    public void renderingExceptionCannotBeAcknowledgedAndCanBeRetried() throws Exception {
+        TestStaticSitePlugin plugin = new TestStaticSitePlugin();
+        String key = "/index.html";
+        plugin.handleStatusPageMap.put(key, StaticSitePlugin.HandleState.NEW);
+        withSite(
+                plugin,
+                true,
+                "blog.example.com",
+                config -> {
+                    File marker = plugin.getCacheFile(plugin.getVersionFileName());
+                    assertThrows(IllegalStateException.class, () -> plugin.doFetch(null));
+                    assertEquals(
+                            StaticSitePlugin.HandleState.RE_FETCH,
+                            plugin.handleStatusPageMap.get(key));
+                    assertFalse(marker.exists());
+                    StaticFetchInterceptor.pages.put(key, "<html><body>retried</body></html>");
+                    plugin.doFetch(renderer(config, StaticFetchInterceptor.class));
+                    assertEquals(
+                            StaticSitePlugin.HandleState.HANDLED,
+                            plugin.handleStatusPageMap.get(key));
+                    assertEquals(plugin.getSiteVersion(), Files.readString(marker.toPath()));
                 });
     }
 
@@ -640,7 +704,7 @@ public class StaticSitePluginTest {
                                     plugin.doFetchWithinBudget(
                                             renderer(config, StaticFetchInterceptor.class),
                                             budget));
-                    assertTrue(plugin.getCacheFile("/a.html").isFile());
+                    assertFalse(plugin.getCacheFile("/a.html").exists());
                     assertFalse(plugin.getCacheFile("/b.html").exists());
                     assertFalse(plugin.getCacheFile(plugin.getVersionFileName()).exists());
                 });

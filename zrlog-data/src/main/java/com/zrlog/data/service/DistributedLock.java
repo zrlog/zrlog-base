@@ -58,6 +58,14 @@ public class DistributedLock implements Lock, AutoCloseable {
     /** Cancellation stops waiting; it never releases another caller's lock. */
     public boolean tryLock(long time, TimeUnit unit, BooleanSupplier cancelled)
             throws InterruptedException {
+        return tryLock(time, unit, cancelled, null);
+    }
+
+    /** An optional server-side reference for recovering a stopped operation. */
+    public boolean tryLock(long time, TimeUnit unit, BooleanSupplier cancelled, String reference)
+            throws InterruptedException {
+        if (reference != null && !reference.matches("[a-z0-9:]{1,96}"))
+            throw new IllegalArgumentException("Invalid lock reference");
         long waitNanos = unit.toNanos(time);
         if (waitNanos <= 0 || waitNanos > TimeUnit.MINUTES.toNanos(10)) {
             throw new IllegalArgumentException("waitTime must be positive and at most 10 minutes");
@@ -72,7 +80,7 @@ public class DistributedLock implements Lock, AutoCloseable {
             if (cancelled.getAsBoolean()) {
                 return false;
             }
-            if (available && tryLock()) {
+            if (available && (reference == null ? tryLock() : acquire(reference))) {
                 return true;
             }
             long remaining = waitNanos - (System.nanoTime() - started);
@@ -102,10 +110,14 @@ public class DistributedLock implements Lock, AutoCloseable {
 
     @Override
     public synchronized boolean tryLock() {
+        return acquire(null);
+    }
+
+    private synchronized boolean acquire(String reference) {
         if (owner != null) {
             return false;
         }
-        String token = UUID.randomUUID().toString();
+        String token = UUID.randomUUID() + (reference == null ? "" : ":" + reference);
         try {
             websites.get()
                     .insertLock(

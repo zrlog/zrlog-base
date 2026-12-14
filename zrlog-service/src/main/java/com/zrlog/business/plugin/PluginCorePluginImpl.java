@@ -269,7 +269,27 @@ public class PluginCorePluginImpl extends BaseLockObject implements PluginCorePl
     public CloseResponseHandle getContext(
             String uri, HttpMethod method, HttpRequest request, AdminTokenVO adminTokenVO)
             throws IOException, URISyntaxException, InterruptedException {
-        String serverBaseUrl = requirePluginServerBaseUrl();
+        return forwardContext(requirePluginServerBaseUrl(), uri, method, request, adminTokenVO);
+    }
+
+    @Override
+    public CloseResponseHandle getViewContext(
+            String uri, HttpRequest request, AdminTokenVO adminTokenVO)
+            throws IOException, URISyntaxException, InterruptedException {
+        // Request-scoped hosts start on demand. Long-lived hosts already start in the background.
+        if (!autoStart()) return getContext(uri, HttpMethod.GET, request, adminTokenVO);
+        String readyUrl = pluginServerBaseUrl;
+        if (readyUrl == null) return null;
+        return forwardContext(readyUrl, uri, HttpMethod.GET, request, adminTokenVO);
+    }
+
+    private CloseResponseHandle forwardContext(
+            String serverBaseUrl,
+            String uri,
+            HttpMethod method,
+            HttpRequest request,
+            AdminTokenVO adminTokenVO)
+            throws IOException, URISyntaxException, InterruptedException {
         CloseResponseHandle handle = new CloseResponseHandle();
         String forwardUrl =
                 serverBaseUrl + uri + (uri.contains("?") ? "&" : "?") + request.getQueryStr();

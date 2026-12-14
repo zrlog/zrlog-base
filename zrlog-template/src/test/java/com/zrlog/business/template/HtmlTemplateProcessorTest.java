@@ -3,7 +3,6 @@ package com.zrlog.business.template;
 import static org.junit.Assert.*;
 
 import com.hibegin.common.util.http.handle.CloseResponseHandle;
-import com.hibegin.http.HttpMethod;
 import com.hibegin.http.server.api.HttpRequest;
 import com.zrlog.business.plugin.PluginCorePlugin;
 import com.zrlog.business.plugin.StaticGenerationBudget;
@@ -100,6 +99,53 @@ public class HtmlTemplateProcessorTest {
     }
 
     @Test
+    public void failedWidgetDoesNotHideArticleOrBecomeCacheable() {
+        for (boolean generating : new boolean[] {false, true}) {
+            HttpRequest request =
+                    (HttpRequest)
+                            Proxy.newProxyInstance(
+                                    getClass().getClassLoader(),
+                                    new Class[] {HttpRequest.class},
+                                    (proxy, method, args) -> {
+                                        if (method.getName().equals("getCreateTime"))
+                                            return System.currentTimeMillis();
+                                        if (method.getName().equals("getContextPath"))
+                                            return "/blog";
+                                        if (method.getName().equals("getHeader") && generating) {
+                                            return com.zrlog.plugin.BaseStaticSitePlugin
+                                                    .STATIC_USER_AGENT;
+                                        }
+                                        return null;
+                                    });
+            PluginCorePlugin plugin =
+                    (PluginCorePlugin)
+                            Proxy.newProxyInstance(
+                                    getClass().getClassLoader(),
+                                    new Class[] {PluginCorePlugin.class},
+                                    (proxy, method, args) -> {
+                                        if (args[0].toString().startsWith("/missing/")
+                                                && !generating) return null;
+                                        if (args[0].toString().startsWith("/missing/"))
+                                            return new CloseResponseHandle();
+                                        throw new java.io.IOException("plugin unavailable");
+                                    });
+            String template =
+                    "<article>Public text</article><plugin name='missing'></plugin><plugin name='broken'></plugin>";
+            var processor = new HtmlTemplateProcessor(request, null, "/", plugin);
+            if (generating) {
+                assertThrows(
+                        java.util.concurrent.CompletionException.class,
+                        () -> processor.transform(template));
+            } else {
+                var page = processor.transform(template);
+                assertTrue(page.contains("Public text"));
+                assertFalse(page.contains("<plugin"));
+                assertTrue(processor.hasFailedPlugin());
+            }
+        }
+    }
+
+    @Test
     public void asyncPluginRenderingPreservesEachApplicationsPluginRequestAndIdentity() {
         HttpRequest request =
                 (HttpRequest)
@@ -124,11 +170,10 @@ public class HtmlTemplateProcessorTest {
                                     getClass().getClassLoader(),
                                     new Class[] {PluginCorePlugin.class},
                                     (proxy, method, args) -> {
-                                        assertEquals("getContext", method.getName());
+                                        assertEquals("getViewContext", method.getName());
                                         assertEquals("/comment/index?post=1", args[0]);
-                                        assertEquals(HttpMethod.GET, args[1]);
-                                        assertSame(request, args[2]);
-                                        assertSame(user, args[3]);
+                                        assertSame(request, args[1]);
+                                        assertSame(user, args[2]);
                                         assertNotSame(requestThread, Thread.currentThread());
                                         CloseResponseHandle handle = new CloseResponseHandle();
                                         handle.handle(
@@ -160,7 +205,9 @@ public class HtmlTemplateProcessorTest {
                                                                 }));
                                         return handle;
                                     });
-            String html = new HtmlTemplateProcessor(request, user, "/", plugin).transform(template);
+            var processor = new HtmlTemplateProcessor(request, user, "/", plugin);
+            String html = processor.transform(template);
+            assertFalse(processor.hasFailedPlugin());
             assertTrue(html.contains("<section>" + application + "</section>"));
             assertFalse(html.contains("<plugin"));
             assertFalse(html.contains(application.equals("Host A") ? "Host B" : "Host A"));

@@ -8,12 +8,15 @@ import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.URI;
 import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -140,6 +143,37 @@ public class BoundedHttpExchangeTest {
         }
     }
 
+    @Test
+    public void cancellationBeforeSubscriptionRejectsLateFileTransfer() throws Exception {
+        Path target = temporary.newFolder().toPath().resolve("early.part");
+        BoundedHttpExchange.Subscriber<Path> subscriber =
+                new BoundedHttpExchange.Subscriber<>(
+                        HttpResponse.BodySubscribers.ofFile(target), 1024);
+        CompletableFuture<Path> body = subscriber.getBody().toCompletableFuture();
+        InterruptedException interrupted =
+                new InterruptedException("cancelled before subscription");
+        subscriber.abort(interrupted);
+        ExecutionException failure =
+                assertThrows(ExecutionException.class, () -> body.get(1, TimeUnit.SECONDS));
+        assertSame(interrupted, failure.getCause());
+
+        AtomicInteger cancellations = new AtomicInteger();
+        subscriber.onSubscribe(
+                new Flow.Subscription() {
+                    @Override
+                    public void request(long n) {
+                        fail("Cancelled download requested data");
+                    }
+
+                    @Override
+                    public void cancel() {
+                        cancellations.incrementAndGet();
+                    }
+                });
+        assertEquals(1, cancellations.get());
+        assertFalse(Files.exists(target));
+    }
+
     @Test(timeout = 5000)
     public void interruptionAbortsFileTransferAndPreservesInterruptFlag() throws Exception {
         Path target = temporary.newFolder().toPath().resolve("core.jar");
@@ -169,7 +203,9 @@ public class BoundedHttpExchangeTest {
             downloader.interrupt();
             downloader.join(1000);
             assertFalse(downloader.isAlive());
-            assertTrue(failure.get() instanceof InterruptedException);
+            if (!(failure.get() instanceof InterruptedException)) {
+                throw new AssertionError("Expected an interrupted download", failure.get());
+            }
             assertEquals(Boolean.TRUE, interrupted.get());
             try (Stream<Path> files = Files.list(target.getParent())) {
                 assertEquals(0, files.count());

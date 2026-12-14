@@ -90,20 +90,23 @@ public final class BoundedHttpExchange {
         }
     }
 
-    private static final class Subscriber<T> implements HttpResponse.BodySubscriber<T> {
+    static final class Subscriber<T> implements HttpResponse.BodySubscriber<T> {
         private final HttpResponse.BodySubscriber<T> delegate;
+        private final CompletableFuture<T> body;
         private final long maxBytes;
         private Flow.Subscription subscription;
         private long received;
         private boolean done;
 
-        private Subscriber(HttpResponse.BodySubscriber<T> delegate, long maxBytes) {
+        Subscriber(HttpResponse.BodySubscriber<T> delegate, long maxBytes) {
             this.delegate = delegate;
+            // A cancellation can precede onSubscribe. Fail our own stage in that case.
+            this.body = delegate.getBody().toCompletableFuture().copy();
             this.maxBytes = maxBytes;
         }
 
         public CompletionStage<T> getBody() {
-            return delegate.getBody();
+            return body;
         }
 
         public synchronized void onSubscribe(Flow.Subscription subscription) {
@@ -134,15 +137,23 @@ public final class BoundedHttpExchange {
         }
 
         public synchronized void onError(Throwable failure) {
-            if (done) return;
-            done = true;
-            delegate.onError(failure);
+            fail(failure, false);
         }
 
         synchronized void abort(Throwable failure) {
+            fail(failure, true);
+        }
+
+        private void fail(Throwable failure, boolean cancel) {
             if (done) return;
             done = true;
-            if (subscription != null) subscription.cancel();
+            if (subscription == null) {
+                // The JDK file subscriber opens its channel in onSubscribe and closes it in
+                // onError.
+                body.completeExceptionally(failure);
+                return;
+            }
+            if (cancel) subscription.cancel();
             delegate.onError(failure);
         }
     }

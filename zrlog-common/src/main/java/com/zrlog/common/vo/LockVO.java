@@ -4,6 +4,15 @@ public class LockVO {
 
     private String name;
     private String remark;
+    private String recoveryId;
+
+    public String getRecoveryId() {
+        return recoveryId;
+    }
+
+    public void setRecoveryId(String recoveryId) {
+        this.recoveryId = recoveryId;
+    }
 
     public String getName() {
         return name;

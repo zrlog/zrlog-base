@@ -55,19 +55,28 @@ public class DbUtils {
         return dbFile;
     }
 
-    private static void handleMySQLDbProperties(File dbFile, Properties properties)
-            throws IOException {
+    static void handleMySQLDbProperties(File dbFile, Properties properties) throws IOException {
         String jdbcUrl = ((String) properties.get("jdbcUrl"));
         if (StringUtils.isEmpty(jdbcUrl)) {
             return;
         }
-        if (jdbcUrl.contains("utf8")) {
+        // Apply legacy defaults only to bare URLs. Explicit options can include TLS,
+        // timezone or encoding settings that must survive a restart or restore.
+        int query = jdbcUrl.indexOf('?');
+        boolean bare = query < 0 || query == jdbcUrl.length() - 1;
+        boolean legacyDriver =
+                "com.mysql.jdbc.Driver".equals(properties.getProperty("driverClass"));
+        if (!bare && !legacyDriver) {
             return;
         }
         try (FileOutputStream fileOutputStream = new FileOutputStream(dbFile)) {
-            properties.put("driverClass", "com.mysql.cj.jdbc.Driver");
-            jdbcUrl = jdbcUrl.split("\\?")[0];
-            properties.put("jdbcUrl", jdbcUrl + "?" + Constants.MYSQL_JDBC_PARAMS);
+            if (legacyDriver) {
+                properties.put("driverClass", "com.mysql.cj.jdbc.Driver");
+            }
+            if (bare) {
+                properties.put(
+                        "jdbcUrl", jdbcUrl + (query < 0 ? "?" : "") + Constants.MYSQL_JDBC_PARAMS);
+            }
             properties.store(fileOutputStream, "Support mysql8");
             if (Constants.debugLoggerPrintAble()) {
                 LOGGER.info("Update mysql " + dbFile.getName() + " success");

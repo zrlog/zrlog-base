@@ -22,7 +22,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
-import java.util.logging.Level;
 import java.util.logging.Logger;
 
 public interface StaticSitePlugin extends BaseStaticSitePlugin {
@@ -295,43 +294,23 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
     }
 
     private CompletableFuture<Void> doAsyncFetch(
-            String key, StaticSiteRenderer renderer, Executor executor) {
+            String key, StaticSiteRenderer renderer, Executor executor, StaticPageBatch batch) {
         getHandleStatusPageMap().put(key, HandleState.HANDING);
         return CompletableFuture.runAsync(
                 () -> {
-                    boolean error = false;
-                    boolean notFoundDocument = Objects.equals(key, notFindFile());
                     try {
                         StaticSiteRenderer.RenderedPage page =
-                                renderer.render(key, getSiteInfo().getHost(), this);
-                        File file = page.file;
-                        if (Objects.nonNull(file)) {
-                            getCacheFiles().add(file);
+                                renderer.render(key, getSiteInfo().getHost(), this, null, batch);
+                        if (page.file == null || !page.file.isFile())
+                            throw new IOException("Static page generation produced no file");
+                        if (!page.uri.startsWith(Constants.ADMIN_URI_BASE_PATH + "/")
+                                && !Objects.equals(key, notFindFile())) {
+                            doParseHtml(page.file);
                         }
-                        if (page.uri.startsWith(Constants.ADMIN_URI_BASE_PATH + "/")) {
-                            return;
-                        }
-                        if (Objects.isNull(file) || !file.exists()) {
-                            LOGGER.warning("Generator " + key + " error: missing static file");
-                            error = true;
-                            return;
-                        }
-                        if (!notFoundDocument) {
-                            doParseHtml(file);
-                        }
-                    } catch (Exception ex) {
-                        LOGGER.warning("Generator " + key + " error: " + ex.getMessage());
-                    } finally {
-                        if (error) {
-                            // 如果抓取错误了，需要暂停一下，避免重新获取过快
-                            try {
-                                Thread.sleep(2000);
-                            } catch (InterruptedException ex) {
-                                LOGGER.warning("Generator " + key + " error: " + ex.getMessage());
-                            }
-                        }
-                        getHandleStatusPageMap()
-                                .put(key, error ? HandleState.RE_FETCH : HandleState.HANDLED);
+                        getHandleStatusPageMap().put(key, HandleState.HANDLED);
+                    } catch (Exception failure) {
+                        getHandleStatusPageMap().put(key, HandleState.RE_FETCH);
+                        throw new IllegalStateException("Could not generate " + key, failure);
                     }
                 },
                 executor);
@@ -341,30 +320,48 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
 
     List<File> getCacheFiles();
 
+    /** Only pages owned by this generator can be retired on its next successful run. */
+    default Set<java.nio.file.Path> publishedPages() {
+        return Set.of();
+    }
+
+    default void publishedPages(Set<java.nio.file.Path> pages) {}
+
+    default void invalidatePublicPages() {}
+
     default void doFetch(StaticSiteRenderer renderer) {
         long start = System.currentTimeMillis();
 
-        try {
-            while (getHandleStatusPageMap().values().stream().anyMatch(e -> e == HandleState.NEW)) {
+        try (var batch = new StaticPageBatch(this)) {
+            while (true) {
+                List<String> pending =
+                        getHandleStatusPageMap().entrySet().stream()
+                                .filter(
+                                        e ->
+                                                e.getValue() == HandleState.NEW
+                                                        || e.getValue() == HandleState.RE_FETCH)
+                                .map(Map.Entry::getKey)
+                                .collect(java.util.stream.Collectors.toList());
+                if (pending.isEmpty()) break;
                 CompletableFuture.allOf(
-                                getHandleStatusPageMap().entrySet().stream()
-                                        .filter(
-                                                e ->
-                                                        Arrays.asList(
-                                                                        HandleState.NEW,
-                                                                        HandleState.RE_FETCH)
-                                                                .contains(e.getValue()))
+                                pending.stream()
                                         .map(
-                                                e -> {
-                                                    return doAsyncFetch(
-                                                            e.getKey(),
-                                                            renderer,
-                                                            getExecutorService());
-                                                })
+                                                key ->
+                                                        doAsyncFetch(
+                                                                key,
+                                                                renderer,
+                                                                getExecutorService(),
+                                                                batch))
                                         .toArray(CompletableFuture[]::new))
                         .join();
             }
-            String version = saveCacheVersion();
+            if (getHandleStatusPageMap().values().stream()
+                    .anyMatch(state -> state != HandleState.HANDLED))
+                throw new IllegalStateException("Static page generation is incomplete");
+            batch.install(null);
+            String version = getSiteVersion();
+            saveCacheVersion(version);
+            batch.commit();
             long usedTime = (System.currentTimeMillis() - start);
             if (Constants.debugLoggerPrintAble()) {
                 LOGGER.info(
@@ -391,72 +388,84 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
                                 + "ms");
             }
         } catch (Exception e) {
-            LOGGER.log(Level.SEVERE, "do fetch error", e.getMessage());
+            throw new IllegalStateException("Static page generation failed", e);
         }
     }
 
     /** Request-lifetime generation never submits page work to the legacy executor. */
     default void doFetchWithinBudget(StaticSiteRenderer renderer, StaticGenerationBudget budget)
             throws Exception {
-        while (true) {
-            budget.check();
-            String key =
-                    getHandleStatusPageMap().entrySet().stream()
-                            .filter(
-                                    entry ->
-                                            entry.getValue() == HandleState.NEW
-                                                    || entry.getValue() == HandleState.RE_FETCH)
-                            .map(Map.Entry::getKey)
-                            .sorted()
-                            .findFirst()
-                            .orElse(null);
-            if (key == null) break;
-            getHandleStatusPageMap().put(key, HandleState.HANDING);
-            try {
-                StaticSiteRenderer.RenderedPage page =
-                        renderer.render(key, getSiteInfo().getHost(), this, budget);
-                budget.check();
-                if (page.file == null || !page.file.isFile())
-                    throw new IOException("Static page generation produced no file");
-                getCacheFiles().add(page.file);
-                if (!page.uri.startsWith(Constants.ADMIN_URI_BASE_PATH + "/")
-                        && !Objects.equals(key, notFindFile())) {
-                    Lock parse = getParseLock();
-                    if (!parse.tryLock(budget.remainingMillis(), TimeUnit.MILLISECONDS))
-                        throw new IllegalStateException(
-                                "Static page parsing time budget exhausted");
-                    try {
-                        budget.check();
-                        StaticSiteHtmlLinks.parseInto(
-                                page.file, getSiteInfo().getHost(), getHandleStatusPageMap());
-                    } finally {
-                        parse.unlock();
-                    }
-                }
-                budget.check();
-                getHandleStatusPageMap().put(key, HandleState.HANDLED);
-            } catch (Exception error) {
-                getHandleStatusPageMap().put(key, HandleState.RE_FETCH);
-                throw error;
-            }
-        }
-        if (getHandleStatusPageMap().values().stream()
-                .anyMatch(state -> state != HandleState.HANDLED))
-            throw new IllegalStateException("Static page generation is incomplete");
-        String version = getSiteVersionWithinBudget(budget);
         budget.check();
-        java.nio.file.Files.createDirectories(
-                getCacheFile(getVersionFileName()).toPath().getParent());
-        java.nio.file.Files.writeString(getCacheFile(getVersionFileName()).toPath(), version);
+        try (var batch = new StaticPageBatch(this)) {
+            while (true) {
+                budget.check();
+                String key =
+                        getHandleStatusPageMap().entrySet().stream()
+                                .filter(
+                                        entry ->
+                                                entry.getValue() == HandleState.NEW
+                                                        || entry.getValue() == HandleState.RE_FETCH)
+                                .map(Map.Entry::getKey)
+                                .sorted()
+                                .findFirst()
+                                .orElse(null);
+                if (key == null) break;
+                getHandleStatusPageMap().put(key, HandleState.HANDING);
+                try {
+                    StaticSiteRenderer.RenderedPage page =
+                            renderer.render(key, getSiteInfo().getHost(), this, budget, batch);
+                    budget.check();
+                    if (page.file == null || !page.file.isFile())
+                        throw new IOException("Static page generation produced no file");
+                    if (!page.uri.startsWith(Constants.ADMIN_URI_BASE_PATH + "/")
+                            && !Objects.equals(key, notFindFile())) {
+                        Lock parse = getParseLock();
+                        if (!parse.tryLock(budget.remainingMillis(), TimeUnit.MILLISECONDS))
+                            throw new IllegalStateException(
+                                    "Static page parsing time budget exhausted");
+                        try {
+                            budget.check();
+                            StaticSiteHtmlLinks.parseInto(
+                                    page.file, getSiteInfo().getHost(), getHandleStatusPageMap());
+                        } finally {
+                            parse.unlock();
+                        }
+                    }
+                    budget.check();
+                    getHandleStatusPageMap().put(key, HandleState.HANDLED);
+                } catch (Exception error) {
+                    getHandleStatusPageMap().put(key, HandleState.RE_FETCH);
+                    throw error;
+                }
+            }
+            if (getHandleStatusPageMap().values().stream()
+                    .anyMatch(state -> state != HandleState.HANDLED))
+                throw new IllegalStateException("Static page generation is incomplete");
+            batch.install(budget);
+            String version = getSiteVersionWithinBudget(budget);
+            budget.check();
+            saveCacheVersion(version);
+            batch.commit();
+        }
         budget.check();
     }
 
     StaticSiteType getType();
 
-    private String saveCacheVersion() {
-        String siteVersion = getSiteVersion();
-        IOUtil.writeStrToFile(siteVersion, getCacheFile(getVersionFileName()));
-        return siteVersion;
+    private void saveCacheVersion(String version) throws IOException {
+        var target = getCacheFile(getVersionFileName()).toPath();
+        java.nio.file.Files.createDirectories(target.getParent());
+        var pending = java.nio.file.Files.createTempFile(target.getParent(), ".version-", ".tmp");
+        try {
+            java.nio.file.Files.writeString(pending, version);
+            java.nio.file.Files.move(
+                    pending,
+                    target,
+                    java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            java.nio.file.Files.deleteIfExists(pending);
+        }
     }
 
     enum HandleState {

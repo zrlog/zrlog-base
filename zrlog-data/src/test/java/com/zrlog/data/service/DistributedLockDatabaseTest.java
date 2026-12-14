@@ -90,6 +90,46 @@ public class DistributedLockDatabaseTest {
     }
 
     @Test
+    public void recoveryIsLimitedToTheSelectedArticleAndObservedHolder() throws Exception {
+        try (var db = open()) {
+            var site = new WebSiteRepository(db.dataSource());
+            var manager = new LockManager(() -> site);
+            String key = "lock_write_article_41";
+            site.insertLock(key, "old", "created");
+            site.insertLock("lock_write_article_42", "old", "created");
+            site.insertLock("lock_write_article_create", "other", "created");
+            site.insertLock("lock_schema_upgrade", "other", "created");
+            var list = manager.getLocks();
+            String id =
+                    list.stream()
+                            .filter(l -> l.getName().equals("write_article_41"))
+                            .findFirst()
+                            .orElseThrow()
+                            .getRecoveryId();
+            assertNotNull(id);
+            assertNotEquals("old", id);
+            assertEquals(2, list.stream().filter(l -> l.getRecoveryId() != null).count());
+            assertFalse(manager.releaseArticleLock(42, id));
+            assertFalse(manager.releaseArticleLock(41, null));
+            assertFalse(manager.releaseArticleLock(41, "old"));
+            site.deleteLock(key, "old");
+            site.insertLock(key, "new", "created");
+            assertFalse(manager.releaseArticleLock(41, id));
+            assertEquals("new", site.findValueByName(key));
+            String current =
+                    manager.getLocks().stream()
+                            .filter(l -> l.getName().equals("write_article_41"))
+                            .findFirst()
+                            .orElseThrow()
+                            .getRecoveryId();
+            assertTrue(manager.releaseArticleLock(41, current));
+            assertFalse(manager.releaseArticleLock(41, current));
+            assertEquals(3, manager.getLocks().size());
+            assertEquals("old", site.findValueByName("lock_write_article_42"));
+        }
+    }
+
+    @Test
     public void shouldRejectUnsupportedOrUnsafeLockOperations() {
         DistributedLock lock =
                 new DistributedLock(

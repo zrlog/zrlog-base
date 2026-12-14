@@ -114,6 +114,36 @@ public class PluginCorePluginImplTest {
         return plugin;
     }
 
+    @Test(timeout = 5000)
+    public void liveViewsSkipBackgroundStartupAndRecoverOnceReady() throws Exception {
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext(
+                "/widget",
+                exchange -> {
+                    byte[] body = "available".getBytes(StandardCharsets.UTF_8);
+                    exchange.sendResponseHeaders(200, body.length);
+                    try (var output = exchange.getResponseBody()) {
+                        output.write(body);
+                    }
+                });
+        server.start();
+        try {
+            var plugin = startedPlugin(server);
+            var starts = new AtomicInteger();
+            setPluginCoreProcess(plugin, pluginCoreProcess(starts, new AtomicInteger(), 0));
+            setPluginServerBaseUrl(plugin, null);
+            var req = request(Collections.emptyMap());
+            assertNull(plugin.getViewContext("/widget", req, null));
+            assertEquals(0, starts.get());
+            setPluginServerBaseUrl(plugin, "http://127.0.0.1:" + server.getAddress().getPort());
+            var response = plugin.getViewContext("/widget", req, null);
+            assertEquals("available", readBody(response.getT().body()));
+            assertEquals(0, starts.get());
+        } finally {
+            server.stop(0);
+        }
+    }
+
     private static void setPluginServerBaseUrl(PluginCorePluginImpl plugin, String value)
             throws Exception {
         Field serverBaseUrl = PluginCorePluginImpl.class.getDeclaredField("pluginServerBaseUrl");

@@ -33,6 +33,16 @@ public final class StaticSiteRenderer {
     RenderedPage render(
             String uri, String host, StaticSitePlugin plugin, StaticGenerationBudget budget)
             throws Exception {
+        return render(uri, host, plugin, budget, null);
+    }
+
+    RenderedPage render(
+            String uri,
+            String host,
+            StaticSitePlugin plugin,
+            StaticGenerationBudget budget,
+            StaticPageBatch batch)
+            throws Exception {
         if (budget != null) budget.check();
         responseConfig.setEnableGzip(false);
         HttpRequest request =
@@ -47,7 +57,7 @@ public final class StaticSiteRenderer {
         int acceptedStatus = uri.equals(plugin.notFindFile()) ? 404 : 200;
         try (BodySaveResponse response =
                 new BodySaveResponse(
-                        request, responseConfig, true, acceptedStatus, plugin, budget)) {
+                        request, responseConfig, true, acceptedStatus, plugin, budget, batch)) {
             new HttpRequestHandlerRunnable(request, response).run();
             response.checkGenerationCompleted();
             if (budget != null) budget.check();

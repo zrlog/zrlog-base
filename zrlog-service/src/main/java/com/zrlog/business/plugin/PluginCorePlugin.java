@@ -53,6 +53,13 @@ public interface PluginCorePlugin extends IPlugin {
             String uri, HttpMethod method, HttpRequest request, AdminTokenVO adminTokenVO)
             throws IOException, URISyntaxException, InterruptedException;
 
+    /** Optional inline content for a live page. Hosts with background startup can fail fast. */
+    default CloseResponseHandle getViewContext(
+            String uri, HttpRequest request, AdminTokenVO adminTokenVO)
+            throws IOException, URISyntaxException, InterruptedException {
+        return getContext(uri, HttpMethod.GET, request, adminTokenVO);
+    }
+
     /** Public inline view rendering owned by the invoking static-generation request. */
     default String renderViewWithinBudget(
             String uri, HttpRequest request, StaticGenerationBudget budget)

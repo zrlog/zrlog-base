@@ -333,7 +333,7 @@ public class V31EntityMetadataUpgradeTest {
                     db.scalar(
                             "SELECT value FROM website WHERE name=?",
                             CacheService.ZRLOG_SQL_VERSION_KEY));
-            // Includes v32 assistant storage and v33's list/comment indexes and version marker.
+            // Includes v32 assistant storage, v33 indexes and v34 draft and token constraints.
             assertTrue(
                     "Empty migration made " + requests.get() + " remote calls",
                     requests.get() <= 118);

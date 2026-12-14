@@ -1,5 +1,10 @@
 [
   {
+    "name": "com.zrlog.data.cache.ArticleVisibility",
+    "allDeclaredConstructors": true,
+    "allDeclaredFields": true
+  },
+  {
     "name": "com.zrlog.data.cache.StartupData$Property",
     "fields": [
       { "name": "name" },

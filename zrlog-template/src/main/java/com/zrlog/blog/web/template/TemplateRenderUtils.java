@@ -92,18 +92,47 @@ public class TemplateRenderUtils {
                         request,
                         cacheService.getPublicWebSiteInfo().getTemplate(),
                         templateDownloadPlugin);
+        return templateInfo(
+                request, cacheService, templatePath, buildBasePageInfo(request, cacheService));
+    }
+
+    public static ArticleDetailPageVO previewInfo(
+            HttpRequest request, CacheService cacheService, ArticleDetailDTO snapshot) {
+        ArticleDetailPageVO page =
+                new ArticleDetailPageVO(
+                        snapshot,
+                        BeanUtil.convert(cacheService.getInitData(), BaseDataInitVO.class));
+        return templateInfo(
+                request, cacheService, cacheService.getPublicWebSiteInfo().getTemplate(), page);
+    }
+
+    public static ArticleListPageVO homePreviewInfo(
+            HttpRequest request,
+            CacheService cacheService,
+            String templatePath,
+            PageData<ArticleBasicDTO> data,
+            Map<String, Object> settings) {
+        var page =
+                new ArticleListPageVO(
+                        data, BeanUtil.convert(cacheService.getInitData(), BaseDataInitVO.class));
+        templateInfo(request, cacheService, templatePath, page);
+        page.get_res().putAll(settings);
+        return page;
+    }
+
+    private static <T extends BasePageInfo> T templateInfo(
+            HttpRequest request, CacheService cacheService, String templatePath, T basePageInfo) {
         I18nVO i18nInfo =
                 I18nUtil.addToRequestWithTemplatePath(
                         templatePath, request, cacheService.getPublicWebSiteInfo().getLanguage());
-        BasePageInfo basePageInfo = buildBasePageInfo(request, cacheService);
         basePageInfo.setTemplate(templatePath);
         basePageInfo.setLang(i18nInfo.getLang());
         basePageInfo.setLocal(i18nInfo.getLocale());
-        Map<String, Object> res = i18nInfo.getBlog().get(i18nInfo.getLocale());
-        if (Objects.nonNull(res)) {
-            res.putAll(cacheService.getTemplateConfigMapWithCache(templatePath));
-            basePageInfo.set_res(res);
-        }
+        Map<String, Object> messages = i18nInfo.getBlog().get(i18nInfo.getLocale());
+        Map<String, Object> res = new HashMap<>();
+        if (messages != null) res.putAll(messages);
+        res.putAll(cacheService.getTemplateConfigMapWithCache(templatePath));
+        basePageInfo.set_res(res);
         fillInfo(request, basePageInfo);
         return basePageInfo;
     }
@@ -181,7 +210,6 @@ public class TemplateRenderUtils {
         basePageInfo.setUrl(WebTools.buildEncodedUrl(request, templateUrl));
         basePageInfo.setTemplateUrl(WebTools.buildEncodedUrl(request, templateUrl));
         basePageInfo.setRurl(baseUrl);
-        basePageInfo.setBaseUrl(baseUrl);
         basePageInfo.setHost(ZrLogUtil.getBlogHost(request, webSite.getHost()));
         basePageInfo.setSearchUrl(
                 WebTools.buildEncodedUrl(request, Constants.getArticleUri() + "search"));

@@ -41,6 +41,12 @@ public class HtmlTemplateProcessor {
 
     private final String staticResourceBaseUrl;
     private final PluginCorePlugin pluginCore;
+    private volatile boolean failedPlugin;
+
+    public boolean hasFailedPlugin() {
+        return failedPlugin;
+    }
+
     private final StaticGenerationBudget budget;
 
     public HtmlTemplateProcessor(
@@ -155,25 +161,45 @@ public class HtmlTemplateProcessor {
 
                     try {
                         CloseResponseHandle handle =
-                                pluginCore.getContext(url, HttpMethod.GET, request, adminTokenVO);
-                        try (InputStream in = handle.getT().body()) {
-                            byte[] bytes = IOUtil.getByteByInputStream(in);
-                            if (handle.getStatusCode() != 200) {
-                                throw new RuntimeException(
-                                        "Template plugin page render status error "
-                                                + handle.getStatusCode()
-                                                + ", response body "
-                                                + new String(bytes));
+                                BaseStaticSitePlugin.isStaticPluginRequest(request)
+                                        ? pluginCore.getContext(
+                                                url, HttpMethod.GET, request, adminTokenVO)
+                                        : pluginCore.getViewContext(url, request, adminTokenVO);
+                        if (handle == null) {
+                            failedPlugin = true;
+                            replaceMap.put(element.outerHtml(), "");
+                            if (BaseStaticSitePlugin.isStaticPluginRequest(request)) {
+                                throw new java.io.IOException("Missing plugin response");
                             }
+                            return;
+                        }
+                        if (handle.getT() == null) {
+                            throw new java.io.IOException("Missing plugin response");
+                        }
+                        try (InputStream in = handle.getT().body()) {
+                            if (handle.getStatusCode() != 200 || in == null) {
+                                throw new java.io.IOException(
+                                        "Invalid plugin response, status "
+                                                + handle.getStatusCode());
+                            }
+                            byte[] bytes = IOUtil.getByteByInputStream(in);
                             replaceMap.put(
                                     element.outerHtml(), new String(bytes, StandardCharsets.UTF_8));
                         }
+                    } catch (InterruptedException interrupted) {
+                        Thread.currentThread().interrupt();
+                        throw new IllegalStateException(
+                                "Plugin view rendering interrupted", interrupted);
                     } catch (Exception e) {
-                        if (e instanceof RuntimeException) {
-                            throw (RuntimeException) e;
+                        if (BaseStaticSitePlugin.isStaticPluginRequest(request)) {
+                            throw new IllegalStateException("Plugin view rendering failed", e);
                         }
-                        throw new RuntimeException(
-                                "Template plugin page render error " + e.getMessage(), e);
+                        failedPlugin = true;
+                        replaceMap.put(element.outerHtml(), "");
+                        java.util.logging.Logger.getLogger(HtmlTemplateProcessor.class.getName())
+                                .warning(
+                                        "Omitting unavailable plugin view: "
+                                                + e.getClass().getSimpleName());
                     }
                 },
                 executorService);

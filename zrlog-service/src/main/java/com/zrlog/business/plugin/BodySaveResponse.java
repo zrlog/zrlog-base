@@ -50,11 +50,31 @@ public class BodySaveResponse extends SimpleHttpResponse implements AutoCloseabl
             int additionalAcceptedStatusCode,
             StaticSitePlugin staticSitePlugin,
             StaticGenerationBudget budget) {
+        this(
+                request,
+                responseConfig,
+                requiredStatusCodeSuccess,
+                additionalAcceptedStatusCode,
+                staticSitePlugin,
+                budget,
+                null);
+    }
+
+    BodySaveResponse(
+            HttpRequest request,
+            ResponseConfig responseConfig,
+            boolean requiredStatusCodeSuccess,
+            int additionalAcceptedStatusCode,
+            StaticSitePlugin staticSitePlugin,
+            StaticGenerationBudget budget,
+            StaticPageBatch batch) {
         super(request, responseConfig);
         this.budget = budget;
         if (budget != null) budget.check();
         this.additionalAcceptedStatusCode = additionalAcceptedStatusCode;
-        this.cacheFile = buildCacheFile(staticSitePlugin);
+        File destination = buildCacheFile(staticSitePlugin);
+        this.cacheFile =
+                batch == null || destination == null ? destination : batch.stage(destination);
         if (Objects.nonNull(cacheFile)) {
             if (cacheFile.exists()) {
                 cacheFile.delete();
@@ -92,13 +112,9 @@ public class BodySaveResponse extends SimpleHttpResponse implements AutoCloseabl
 
     @Override
     protected void send(byte[] bytes, boolean body, boolean close) {
-        if (budget == null) {
-            sendBody(bytes, body, close);
-            return;
-        }
         try {
             if (generationFailure != null) throw generationFailure;
-            budget.remainingMillis();
+            if (budget != null) budget.remainingMillis();
             sendBody(bytes, body, close);
         } catch (RuntimeException error) {
             generationFailure = error;

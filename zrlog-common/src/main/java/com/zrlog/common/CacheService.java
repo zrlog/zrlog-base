@@ -12,6 +12,13 @@ public interface CacheService {
 
     String ZRLOG_SQL_VERSION_KEY = "zrlogSqlVersion";
 
+    String ARTICLE_VISIBILITY_KEY = "article_visibility";
+
+    /** Check before using cached public article data, including sidebars and page exports. */
+    default String ensurePublicVisibility() {
+        return "";
+    }
+
     long getWebSiteVersion();
 
     BaseDataInitVO getInitData();

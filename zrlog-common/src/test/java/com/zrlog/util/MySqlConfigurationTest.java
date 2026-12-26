@@ -2,6 +2,7 @@ package com.zrlog.util;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 
 import com.zrlog.common.Constants;
 import java.io.File;
@@ -43,7 +44,7 @@ public class MySqlConfigurationTest {
 
     @Test
     public void legacyDriverCanUpgradeWithoutDroppingOptions() throws Exception {
-        String url = BASE + "?useSSL=true&rewriteBatchedStatements=true";
+        String url = BASE + "?useSSL=true&rewriteBatchedStatements=true&connectionTimeZone=GMT";
         var properties = migrate(write(OLD, url));
         assertEquals(CURRENT, properties.getProperty("driverClass"));
         assertEquals(url, properties.getProperty("jdbcUrl"));
@@ -56,6 +57,8 @@ public class MySqlConfigurationTest {
             var settings = migrate(file);
             assertEquals(CURRENT, settings.getProperty("driverClass"));
             assertEquals(BASE + "?" + Constants.MYSQL_JDBC_PARAMS, settings.getProperty("jdbcUrl"));
+            assertFalse(settings.getProperty("jdbcUrl").contains("serverTimezone="));
+            assertFalse(settings.getProperty("jdbcUrl").contains("connectionTimeZone="));
             assertEquals(settings, migrate(file));
         }
     }

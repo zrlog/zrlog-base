@@ -4,6 +4,7 @@ import com.hibegin.common.dao.dto.PageData;
 import com.hibegin.common.util.BeanUtil;
 import com.hibegin.common.util.LoggerUtil;
 import com.hibegin.common.util.StringUtils;
+import com.hibegin.common.util.UrlEncodeUtils;
 import com.hibegin.http.server.api.HttpRequest;
 import com.hibegin.http.server.util.PathUtil;
 import com.zrlog.blog.web.plugin.TemplateDownloadPlugin;
@@ -96,12 +97,16 @@ public class TemplateRenderUtils {
                 request, cacheService, templatePath, buildBasePageInfo(request, cacheService));
     }
 
+    private static BaseDataInitVO previewData(CacheService cacheService) {
+        // Both sandboxed previews load theme assets from the application origin.
+        var data = BeanUtil.convert(cacheService.getInitData(), BaseDataInitVO.class);
+        data.getWebSite().setStaticResourceHost("");
+        return data;
+    }
+
     public static ArticleDetailPageVO previewInfo(
             HttpRequest request, CacheService cacheService, ArticleDetailDTO snapshot) {
-        ArticleDetailPageVO page =
-                new ArticleDetailPageVO(
-                        snapshot,
-                        BeanUtil.convert(cacheService.getInitData(), BaseDataInitVO.class));
+        ArticleDetailPageVO page = new ArticleDetailPageVO(snapshot, previewData(cacheService));
         return templateInfo(
                 request, cacheService, cacheService.getPublicWebSiteInfo().getTemplate(), page);
     }
@@ -112,9 +117,7 @@ public class TemplateRenderUtils {
             String templatePath,
             PageData<ArticleBasicDTO> data,
             Map<String, Object> settings) {
-        var page =
-                new ArticleListPageVO(
-                        data, BeanUtil.convert(cacheService.getInitData(), BaseDataInitVO.class));
+        var page = new ArticleListPageVO(data, previewData(cacheService));
         templateInfo(request, cacheService, templatePath, page);
         page.get_res().putAll(settings);
         return page;
@@ -194,21 +197,17 @@ public class TemplateRenderUtils {
             boolean staticBlog,
             PublicWebSiteInfo webSite,
             BasePageInfo basePageInfo) {
-        String templateUrl;
         String templatePath = basePageInfo.getTemplate();
-        if (staticBlog) {
-            templateUrl = templatePath;
-        } else if (isCdnResourceAble(webSite, templatePath)) {
-            String cndUrl = "//" + webSite.getStaticResourceHost();
-            templateUrl = cndUrl + templatePath;
-            basePageInfo.setStaticResourceBaseUrl(cndUrl + "/");
-        } else {
-            templateUrl = basePageInfo.getTemplate();
+        String templateUrl = WebTools.buildEncodedUrl(request, templatePath);
+        if (!staticBlog && isCdnResourceAble(webSite, templatePath)) {
+            String cdnOrigin = UrlEncodeUtils.encodeUrl("//" + webSite.getStaticResourceHost());
+            templateUrl = cdnOrigin + templateUrl;
+            basePageInfo.setStaticResourceBaseUrl(cdnOrigin + "/");
         }
         String baseUrl = WebTools.getHomeUrl(request);
         basePageInfo.setBaseUrl(baseUrl);
-        basePageInfo.setUrl(WebTools.buildEncodedUrl(request, templateUrl));
-        basePageInfo.setTemplateUrl(WebTools.buildEncodedUrl(request, templateUrl));
+        basePageInfo.setUrl(templateUrl);
+        basePageInfo.setTemplateUrl(templateUrl);
         basePageInfo.setRurl(baseUrl);
         basePageInfo.setHost(ZrLogUtil.getBlogHost(request, webSite.getHost()));
         basePageInfo.setSearchUrl(
@@ -216,7 +215,8 @@ public class TemplateRenderUtils {
     }
 
     private static boolean isCdnResourceAble(PublicWebSiteInfo webSite, String templatePath) {
-        if (Objects.equals("0", System.getenv().get("CDN"))) {
+        if (StringUtils.isEmpty(webSite.getStaticResourceHost())
+                || "0".equals(System.getenv("CDN"))) {
             return false;
         }
         Properties properties = new Properties();
@@ -226,10 +226,7 @@ public class TemplateRenderUtils {
         }
         try (FileInputStream fileInputStream = new FileInputStream(file)) {
             properties.load(fileInputStream);
-            if (properties.getProperty("staticResource") != null) {
-                return webSite.getStaticResourceHost() != null
-                        && !"".equals(webSite.getStaticResourceHost());
-            }
+            return properties.getProperty("staticResource") != null;
         } catch (IOException e) {
             LOGGER.log(Level.SEVERE, "load properties error", e);
         }

@@ -261,7 +261,92 @@ public class ZrLogConfigShutdownTest {
             }
         }
 
+        @Test(timeout = 10000)
+        public void stopAndReloadCancelOnlyTheOwnedPluginStarter() throws Exception {
+            TestConfig config = new TestConfig();
+            BlockingPlugin first = new BlockingPlugin();
+            BlockingPlugin replacement = new BlockingPlugin();
+            BlockingPlugin next = new BlockingPlugin();
+            try {
+                config.startup = List.of(first, next);
+                config.startPlugins(true);
+                await(first.started);
+                config.startup = List.of(replacement, next);
+                config.startPlugins(true);
+                await(replacement.started);
+                assertTrue(first.cancelledBeforeStop);
+                config.stop();
+                assertTrue(replacement.cancelledBeforeStop);
+                assertEquals(1, next.started.getCount());
+                config.startPlugins(false);
+                assertTrue(config.getAllPlugins().isEmpty());
+                assertFalse(Thread.currentThread().isInterrupted());
+            } finally {
+                first.release.countDown();
+                replacement.release.countDown();
+                next.release.countDown();
+                config.stop();
+            }
+        }
+
+        @Test(timeout = 10000)
+        public void stopDuringAutoStartCheckDoesNotLaunchThePlugin() {
+            TestConfig config = new TestConfig();
+            CountDownLatch checking = new CountDownLatch(1);
+            BlockingPlugin plugin =
+                    new BlockingPlugin() {
+                        @Override
+                        public boolean autoStart() {
+                            checking.countDown();
+                            try {
+                                release.await();
+                            } catch (InterruptedException ignored) {
+                                // Simulate a readiness hook returning normally after cancellation.
+                            }
+                            return true;
+                        }
+                    };
+            try {
+                config.startup = List.of(plugin);
+                config.startPlugins(true);
+                await(checking);
+                config.stop();
+                assertEquals(1, plugin.started.getCount());
+            } finally {
+                plugin.release.countDown();
+                config.stop();
+            }
+        }
+
+        private static class BlockingPlugin implements IPlugin {
+            final CountDownLatch started = new CountDownLatch(1);
+            final CountDownLatch release = new CountDownLatch(1);
+            volatile boolean cancelled;
+            boolean cancelledBeforeStop;
+
+            public boolean start() {
+                started.countDown();
+                try {
+                    release.await();
+                } catch (InterruptedException ignored) {
+                    // Even a plugin that consumes the interrupt must not start its successor.
+                    cancelled = true;
+                }
+                return false;
+            }
+
+            public boolean isStarted() {
+                return false;
+            }
+
+            public boolean stop() {
+                cancelledBeforeStop = cancelled;
+                return true;
+            }
+        }
+
         private static class TestConfig extends ZrLogConfig {
+            private List<IPlugin> startup = Collections.emptyList();
             private final AtomicInteger beforeCalls = new AtomicInteger();
             private final AtomicInteger afterCalls = new AtomicInteger();
             private final AtomicInteger pluginStops = new AtomicInteger();
@@ -297,7 +382,7 @@ public class ZrLogConfigShutdownTest {
 
             @Override
             public boolean isInstalled() {
-                return false;
+                return startup != null && !startup.isEmpty();
             }
 
             @Override
@@ -307,7 +392,7 @@ public class ZrLogConfigShutdownTest {
 
             @Override
             public List<IPlugin> getBasePluginList() {
-                return Collections.emptyList();
+                return startup;
             }
 
             @Override

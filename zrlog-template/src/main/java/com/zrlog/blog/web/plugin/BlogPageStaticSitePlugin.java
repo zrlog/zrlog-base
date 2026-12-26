@@ -373,6 +373,8 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
 
     @Override
     public boolean stop() {
+        // Let accepted page futures finish so the current batch can complete or roll back.
+        executorService.shutdown();
         return true;
     }
 

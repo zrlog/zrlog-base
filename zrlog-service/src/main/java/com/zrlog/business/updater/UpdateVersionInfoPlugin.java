@@ -60,6 +60,10 @@ public class UpdateVersionInfoPlugin implements IPlugin {
             return null;
         }
         Version copyVersion = BeanUtil.convert(version, Version.class);
+        // Gson's default date format loses milliseconds and the offset during a DST overlap.
+        if (version.getBuildDate() != null) {
+            copyVersion.setBuildDate(new java.util.Date(version.getBuildDate().getTime()));
+        }
         copyVersion.setType(
                 I18nUtil.getBackendStringFromRes(
                         isPreviewVersion(version)

@@ -124,6 +124,7 @@ public class ServiceWebAndNoticeTest {
         assertNull(nullResponse.getVersion());
         assertFalse(missingDate.getUpgrade());
         assertNull(missingDate.getVersion());
+        assertNull(missingDate.getPublishedAt());
     }
 
     @Test
@@ -192,6 +193,30 @@ public class ServiceWebAndNoticeTest {
         assertNotNull(notice);
         assertEquals("future-build", notice.getVersion().getBuildId());
         assertEquals(version.getBuildDate().getTime(), notice.getUpdatedAt().longValue());
+    }
+
+    @Test
+    public void storedUpgradeUsesReleaseMillisEvenIfTheServerTimeZoneChanged() {
+        long publishedAt = java.time.Instant.parse("2099-01-01T00:15:31.123Z").toEpochMilli();
+        Version version = futureVersion();
+        version.setBuildDate(new Date(publishedAt + 8 * 3_600_000L));
+        StoredUpgradeNotice stored = new StoredUpgradeNotice();
+        stored.setVersion(version);
+        stored.setUpdatedAt(publishedAt);
+        FakeWebsiteKvService kv = new FakeWebsiteKvService();
+        kv.storedJson = new Gson().toJson(stored);
+
+        CheckVersionResponse response = noticeService(kv).getNotice();
+        assertEquals(Long.valueOf(publishedAt), response.getPublishedAt());
+        assertEquals(publishedAt, response.getVersion().getBuildDate().getTime());
+        assertNull(response.getCheckedAt());
+
+        stored.setUpdatedAt(null);
+        version.setBuildDate(new Date(publishedAt - 123L));
+        kv.storedJson = new Gson().toJson(stored);
+        assertEquals(
+                Long.valueOf(version.getBuildDate().getTime()),
+                noticeService(kv).getNotice().getPublishedAt());
     }
 
     @Test

@@ -10,6 +10,7 @@ import com.zrlog.common.vo.Version;
 import com.zrlog.util.ZrLogUtil;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
+import java.util.Date;
 import java.util.Objects;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Logger;
@@ -81,7 +82,12 @@ public class UpgradeNoticeService {
         if (StringUtils.isEmpty(json)) {
             return null;
         }
-        return gson.fromJson(json, StoredUpgradeNotice.class);
+        StoredUpgradeNotice notice = gson.fromJson(json, StoredUpgradeNotice.class);
+        // The cached buildDate is local text. updatedAt stores the original release instant.
+        if (notice != null && notice.getVersion() != null && notice.getUpdatedAt() != null) {
+            notice.getVersion().setBuildDate(new Date(notice.getUpdatedAt()));
+        }
+        return notice;
     }
 
     public void clearStoredUpgradeNotice() {

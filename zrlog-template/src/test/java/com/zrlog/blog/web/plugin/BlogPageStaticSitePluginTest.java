@@ -22,6 +22,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -98,7 +99,26 @@ public class BlogPageStaticSitePluginTest {
         return new StaticGenerationBudget(ExecutionDeadline.afterMillis(5000), () -> {});
     }
 
+    @Test
+    public void stopReleasesThePageWorkersAndDrainsAcceptedWork() throws Exception {
+        withPlugin(
+                false,
+                (plugin, site) -> {
+                    ExecutorService workers = (ExecutorService) plugin.getExecutorService();
+                    var result = workers.submit(() -> "rendered");
+                    assertTrue(plugin.stop());
+                    assertTrue(plugin.stop());
+                    assertTrue(workers.isShutdown());
+                    assertEquals("rendered", result.get(2, TimeUnit.SECONDS));
+                    assertTrue(workers.awaitTermination(2, TimeUnit.SECONDS));
+                });
+    }
+
     private void withPlugin(Scenario scenario) throws Exception {
+        withPlugin(true, scenario);
+    }
+
+    private void withPlugin(boolean bounded, Scenario scenario) throws Exception {
         String previous = System.getProperty("sws.root.path");
         BlogPageStaticSitePlugin plugin = null;
         try {
@@ -132,7 +152,7 @@ public class BlogPageStaticSitePluginTest {
                             "",
                             () -> favicon);
             // Any accidental use of the legacy worker pool now rejects immediately.
-            ((ExecutorService) plugin.getExecutorService()).shutdownNow();
+            if (bounded) ((ExecutorService) plugin.getExecutorService()).shutdownNow();
             scenario.run(plugin, site);
         } finally {
             if (plugin != null) ((ExecutorService) plugin.getExecutorService()).shutdownNow();

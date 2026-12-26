@@ -28,25 +28,29 @@ public final class StartupData {
         if (snapshot == null) {
             String sqlVersion = null;
             String cache = null;
+            String visibility = "";
             // These columns exist before Entity metadata migrations have run.
             for (Property row :
                     websites.get()
                             .queryList(
-                                    "SELECT name,value FROM website WHERE name IN (?,?)",
+                                    "SELECT name,value FROM website WHERE name IN (?,?,?)",
                                     Property.class,
                                     CacheService.ZRLOG_SQL_VERSION_KEY,
-                                    CACHE_KEY)) {
+                                    CACHE_KEY,
+                                    CacheService.ARTICLE_VISIBILITY_KEY)) {
                 if (CacheService.ZRLOG_SQL_VERSION_KEY.equals(row.name)) sqlVersion = row.value;
                 else if (CACHE_KEY.equals(row.name)) cache = row.value;
+                else if (CacheService.ARTICLE_VISIBILITY_KEY.equals(row.name))
+                    visibility = row.value == null || row.value.isEmpty() ? null : row.value;
             }
-            snapshot = new Snapshot(sqlVersion, cache);
+            snapshot = new Snapshot(sqlVersion, cache, visibility);
         }
         return snapshot;
     }
 
     /** Do not retain the serialized cache after CacheService has consumed it. */
-    synchronized String takeCache() throws SQLException {
-        String value = read().cache;
+    synchronized Snapshot takeCache() throws SQLException {
+        Snapshot value = read();
         snapshot = null;
         return value;
     }
@@ -56,13 +60,15 @@ public final class StartupData {
         snapshot = null;
     }
 
-    private static final class Snapshot {
+    static final class Snapshot {
         private final String sqlVersion;
-        private final String cache;
+        final String cache;
+        final String visibility;
 
-        private Snapshot(String sqlVersion, String cache) {
+        private Snapshot(String sqlVersion, String cache, String visibility) {
             this.sqlVersion = sqlVersion;
             this.cache = cache;
+            this.visibility = visibility;
         }
     }
 

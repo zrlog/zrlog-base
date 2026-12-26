@@ -34,6 +34,10 @@ final class StaticPageBatch implements AutoCloseable {
         return path.toFile();
     }
 
+    Map<Path, Path> stagedPages() {
+        return java.util.Collections.unmodifiableMap(staged);
+    }
+
     void install(StaticGenerationBudget budget) throws IOException {
         for (var entry : staged.entrySet()) {
             if (budget != null) budget.check();
@@ -72,29 +76,28 @@ final class StaticPageBatch implements AutoCloseable {
         plugin.publishedPages(java.util.Set.copyOf(staged.keySet()));
     }
 
+    void rollback() throws IOException {
+        IOException rollback = null;
+        for (var entry : previous.entrySet()) {
+            try {
+                if (entry.getValue() == null) Files.deleteIfExists(entry.getKey());
+                else Files.move(entry.getValue(), entry.getKey(), ATOMIC_MOVE, REPLACE_EXISTING);
+            } catch (IOException failure) {
+                if (rollback == null) rollback = failure;
+                else rollback.addSuppressed(failure);
+            }
+        }
+        plugin.getCacheFiles()
+                .removeIf(file -> previous.containsKey(file.toPath().toAbsolutePath().normalize()));
+        plugin.getHandleStatusPageMap()
+                .replaceAll((key, state) -> StaticSitePlugin.HandleState.RE_FETCH);
+        previous.clear();
+        if (rollback != null) throw rollback;
+    }
+
     @Override
     public void close() throws IOException {
-        if (!committed) {
-            IOException rollback = null;
-            for (var entry : previous.entrySet()) {
-                try {
-                    if (entry.getValue() == null) Files.deleteIfExists(entry.getKey());
-                    else
-                        Files.move(entry.getValue(), entry.getKey(), ATOMIC_MOVE, REPLACE_EXISTING);
-                } catch (IOException failure) {
-                    if (rollback == null) rollback = failure;
-                    else rollback.addSuppressed(failure);
-                }
-            }
-            plugin.getCacheFiles()
-                    .removeIf(
-                            file ->
-                                    previous.containsKey(
-                                            file.toPath().toAbsolutePath().normalize()));
-            plugin.getHandleStatusPageMap()
-                    .replaceAll((key, state) -> StaticSitePlugin.HandleState.RE_FETCH);
-            if (rollback != null) throw rollback;
-        }
+        if (!committed && !previous.isEmpty()) rollback();
         try (var entries = Files.newDirectoryStream(directory)) {
             for (Path path : entries) Files.deleteIfExists(path);
         }

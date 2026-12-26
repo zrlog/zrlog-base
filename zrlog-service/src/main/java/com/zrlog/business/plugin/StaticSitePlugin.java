@@ -329,6 +329,48 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
 
     default void invalidatePublicPages() {}
 
+    @FunctionalInterface
+    interface Publication {
+        String install() throws IOException;
+    }
+
+    /** Let the owning site coordinate the final file swap with withdrawal and request writes. */
+    default String publishPages(
+            Map<java.nio.file.Path, java.nio.file.Path> staged,
+            StaticGenerationBudget budget,
+            Publication publication)
+            throws IOException {
+        return publication.install();
+    }
+
+    private String publish(StaticPageBatch batch, StaticGenerationBudget budget)
+            throws IOException {
+        return publishPages(
+                batch.stagedPages(),
+                budget,
+                () -> {
+                    try {
+                        batch.install(budget);
+                        String version =
+                                budget == null
+                                        ? getSiteVersion()
+                                        : getSiteVersionWithinBudget(budget);
+                        if (budget != null) budget.check();
+                        saveCacheVersion(version);
+                        batch.commit();
+                        return version;
+                    } catch (IOException | RuntimeException failure) {
+                        // Restore the old files before the owner releases the publication guard.
+                        try {
+                            batch.rollback();
+                        } catch (IOException rollback) {
+                            failure.addSuppressed(rollback);
+                        }
+                        throw failure;
+                    }
+                });
+    }
+
     default void doFetch(StaticSiteRenderer renderer) {
         long start = System.currentTimeMillis();
 
@@ -358,10 +400,7 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
             if (getHandleStatusPageMap().values().stream()
                     .anyMatch(state -> state != HandleState.HANDLED))
                 throw new IllegalStateException("Static page generation is incomplete");
-            batch.install(null);
-            String version = getSiteVersion();
-            saveCacheVersion(version);
-            batch.commit();
+            String version = publish(batch, null);
             long usedTime = (System.currentTimeMillis() - start);
             if (Constants.debugLoggerPrintAble()) {
                 LOGGER.info(
@@ -441,11 +480,7 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
             if (getHandleStatusPageMap().values().stream()
                     .anyMatch(state -> state != HandleState.HANDLED))
                 throw new IllegalStateException("Static page generation is incomplete");
-            batch.install(budget);
-            String version = getSiteVersionWithinBudget(budget);
-            budget.check();
-            saveCacheVersion(version);
-            batch.commit();
+            publish(batch, budget);
         }
         budget.check();
     }

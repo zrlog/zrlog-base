@@ -1,8 +1,10 @@
 package com.zrlog.data.cache;
 
 import com.google.gson.Gson;
+import com.google.gson.JsonObject;
 import com.hibegin.common.util.LoggerUtil;
 import com.hibegin.common.util.StringUtils;
+import com.zrlog.common.cache.vo.BaseDataInitVO;
 import com.zrlog.data.repository.WebSiteRepository;
 import jakarta.inject.Inject;
 import jakarta.inject.Provider;
@@ -55,6 +57,31 @@ public class WebsiteCacheService {
         } catch (Exception e) {
             LOGGER.log(Level.FINE, "Write website JSON cache failed, key=" + key, e);
             return false;
+        }
+    }
+
+    // Persist the revision in the same row as its data, without adding a field to /api/cache.
+    boolean putInitData(BaseDataInitVO data, String revision) {
+        if (revision.isEmpty()) return putJson(StartupData.CACHE_KEY, data);
+        JsonObject snapshot = GSON.toJsonTree(data).getAsJsonObject();
+        snapshot.addProperty("_articleVisibility", revision);
+        return putJson(StartupData.CACHE_KEY, snapshot);
+    }
+
+    BaseDataInitVO decodeInitData(StartupData.Snapshot startup) {
+        JsonObject stored = decodeJson(StartupData.CACHE_KEY, startup.cache, JsonObject.class);
+        if (stored == null) return null;
+        var marker = stored.remove("_articleVisibility");
+        // Legacy snapshots are only valid before the first withdrawal. A prepared
+        // WebAPI write carries ":pending" and cannot match the committed marker.
+        if (marker != null && !marker.isJsonPrimitive()) return null;
+        String revision = marker == null ? "" : marker.getAsString();
+        if (!revision.equals(startup.visibility)) return null;
+        try {
+            return GSON.fromJson(stored, BaseDataInitVO.class);
+        } catch (RuntimeException invalid) {
+            LOGGER.log(Level.FINE, "Invalid startup cache", invalid);
+            return null;
         }
     }
 

@@ -14,10 +14,18 @@ public interface CacheService {
 
     String ARTICLE_VISIBILITY_KEY = "article_visibility";
 
-    /** Check before using cached public article data, including sidebars and page exports. */
+    /** Force a check against the shared marker before exporting pages. */
     default String ensurePublicVisibility() {
         return "";
     }
+
+    /** Local public snapshot for visitors. A null revision disables HTML reuse until refreshed. */
+    default String cachedPublicVisibility() {
+        return ensurePublicVisibility();
+    }
+
+    /** Drop article data immediately, even if the next refresh fails. */
+    default void invalidatePublicArticles() {}
 
     long getWebSiteVersion();
 

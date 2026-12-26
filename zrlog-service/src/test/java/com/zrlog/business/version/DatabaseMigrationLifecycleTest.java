@@ -72,9 +72,10 @@ public class DatabaseMigrationLifecycleTest {
             db.afterWebApiQuery(
                     (sql, params) -> {
                         if (params != null
-                                && params.length == 2
+                                && params.length == 3
                                 && CacheService.ZRLOG_SQL_VERSION_KEY.equals(params[0])
-                                && StartupData.CACHE_KEY.equals(params[1]))
+                                && StartupData.CACHE_KEY.equals(params[1])
+                                && CacheService.ARTICLE_VISIBILITY_KEY.equals(params[2]))
                             startupReads.incrementAndGet();
                     });
             db.beforeWebApiUpdate(

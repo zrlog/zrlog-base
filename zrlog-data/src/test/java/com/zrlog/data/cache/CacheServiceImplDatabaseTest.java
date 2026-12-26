@@ -2,6 +2,9 @@ package com.zrlog.data.cache;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 import com.google.gson.Gson;
 import com.hibegin.common.dao.DataSourceWrapper;
@@ -28,6 +31,7 @@ import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -104,6 +108,58 @@ public class CacheServiceImplDatabaseTest {
         Field field = Unsafe.class.getDeclaredField("theUnsafe");
         field.setAccessible(true);
         return (T) ((Unsafe) field.get(null)).allocateInstance(type);
+    }
+
+    @Test
+    public void malformedMarkerWithoutStoredDataStillLoadsDynamicSiteSettings() throws Exception {
+        try (var db = ZrLogTestDatabase.open(databaseType)) {
+            var websites = new WebSiteRepository(db.dataSource());
+            websites.updateByKV("title", "Readable");
+            websites.updateByKV("article_visibility", "");
+            var cache = DaggerDataComponent.factory().create(db::dataSource, () -> true).cache();
+            assertNull(cache.cachedPublicVisibility());
+            assertEquals("Readable", cache.getInitData().getWebSite().getTitle());
+            assertTrue(cache.getInitData().getHotLogs().isEmpty());
+            websites.updateByKV("article_visibility", "restored");
+            cache.refreshInitData();
+            assertEquals("restored", cache.cachedPublicVisibility());
+        }
+    }
+
+    @Test
+    public void visitorsReuseLocalDataAndMissedMaintenanceIsRecoveredOnExpiry() throws Exception {
+        try (var db = ZrLogTestDatabase.open(databaseType)) {
+            var websites = new WebSiteRepository(db.dataSource());
+            websites.updateByKV("title", "Public site");
+            var cache =
+                    (CacheServiceImpl)
+                            DaggerDataComponent.factory()
+                                    .create(db::dataSource, () -> true)
+                                    .cache();
+            var original = cache.getInitData();
+            websites.updateByKV("article_visibility", "other-instance");
+            for (int i = 0; i < 10; i++) {
+                assertEquals("", cache.cachedPublicVisibility());
+                assertSame(original, cache.getInitData());
+            }
+            // Only the first expired reader checks the shared marker.
+            long expiry = System.nanoTime() + TimeUnit.MINUTES.toNanos(6);
+            assertEquals("other-instance", cache.cachedPublicVisibility(expiry));
+            assertTrue(cache.getInitData().getVersion() > original.getVersion());
+            websites.updateByKV("article_visibility", "scheduled");
+            cache.refreshInitData();
+            assertEquals("scheduled", cache.cachedPublicVisibility());
+
+            db.execute("UPDATE website SET value='' WHERE name='article_visibility'");
+            var snapshot = cache.getInitData();
+            assertEquals("scheduled", cache.cachedPublicVisibility(expiry));
+            assertSame(snapshot, cache.getInitData());
+            cache.invalidatePublicArticles();
+            assertNull(cache.cachedPublicVisibility(expiry + TimeUnit.MINUTES.toNanos(6)));
+            assertEquals("Public site", cache.getInitData().getWebSite().getTitle());
+            websites.updateByKV("article_visibility", "recovered");
+            assertEquals("recovered", cache.ensurePublicVisibility());
+        }
     }
 
     @Test

@@ -30,6 +30,22 @@ public class BaseDataInitVO implements Serializable {
 
     public BaseDataInitVO() {}
 
+    /** Preserve site settings and navigation while rebuilding the article sidebars. */
+    public BaseDataInitVO withoutArticles() {
+        BaseDataInitVO copy = new BaseDataInitVO();
+        copy.version = version;
+        copy.webSiteVersion = webSiteVersion;
+        copy.webSite = webSite;
+        copy.users = users;
+        copy.tags = tags;
+        copy.types = types;
+        copy.links = links;
+        copy.plugins = plugins;
+        copy.logNavs = logNavs;
+        copy.templateConfigCacheMap = templateConfigCacheMap;
+        return copy;
+    }
+
     public Map<String, Long> getArchives() {
         return archives;
     }

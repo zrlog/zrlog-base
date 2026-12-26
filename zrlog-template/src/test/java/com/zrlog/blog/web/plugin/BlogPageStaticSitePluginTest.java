@@ -17,10 +17,12 @@ import com.zrlog.common.vo.PublicWebSiteInfo;
 import com.zrlog.data.dto.FaviconBase64DTO;
 import com.zrlog.util.ExecutionDeadline;
 import java.io.ByteArrayInputStream;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import org.junit.Rule;
@@ -29,6 +31,144 @@ import org.junit.rules.TemporaryFolder;
 
 public class BlogPageStaticSitePluginTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
+
+    private static HttpRequest request(String uri) {
+        var attributes = new HashMap<String, Object>();
+        return (HttpRequest)
+                Proxy.newProxyInstance(
+                        HttpRequest.class.getClassLoader(),
+                        new Class<?>[] {HttpRequest.class},
+                        (proxy, method, args) -> {
+                            if (method.getName().equals("getUri")) return uri;
+                            if (method.getName().equals("getAttr")) return attributes;
+                            return null;
+                        });
+    }
+
+    @Test
+    public void withdrawalRetiresBatchAndRequestPagesWithoutTouchingAssets() throws Exception {
+        for (boolean bounded : new boolean[] {true, false}) {
+            withPlugin(
+                    bounded,
+                    (plugin, site) -> {
+                        assertTrue(bounded ? plugin.startWithinBudget(budget()) : plugin.start());
+                        var home = plugin.getCacheFile("/index.html").toPath();
+                        var article = plugin.getCacheFile("/article.html").toPath();
+                        var extra = plugin.getCacheFile("/sort/other.html").toPath();
+                        var old = Files.readAllBytes(article);
+                        assertArrayEquals(old, plugin.readPublicPage(request("/article.html")));
+                        assertArrayEquals(
+                                Files.readAllBytes(home), plugin.readPublicPage(request("/")));
+                        HttpRequest list = request("/sort/other.html");
+                        assertNull(plugin.readPublicPage(list));
+                        plugin.cachePublicPage(list, "related");
+                        assertEquals("related", Files.readString(extra));
+                        assertArrayEquals(
+                                "related".getBytes(StandardCharsets.UTF_8),
+                                plugin.readPublicPage(list));
+                        HttpRequest slow = request("/late.html");
+                        assertNull(plugin.readPublicPage(slow));
+                        plugin.invalidatePublicPages();
+                        assertFalse(Files.exists(home));
+                        assertFalse(Files.exists(article));
+                        assertFalse(Files.exists(extra));
+                        assertTrue(
+                                plugin.getCacheFile("/include/templates/fixture/css/main.css")
+                                        .exists());
+                        assertTrue(plugin.getCacheFile("/version.txt").exists());
+                        plugin.cachePublicPage(slow, "retired");
+                        assertFalse(plugin.getCacheFile("/late.html").exists());
+                        Files.write(article, old);
+                        assertNull(
+                                plugin.readPublicPage(request("/article.html"), () -> "withdrawn"));
+                        assertNull(plugin.readPublicPage(request("/article.html"), () -> null));
+                    });
+        }
+    }
+
+    @Test
+    public void aNewBatchRejectsLateWritersAndChangedFilesEvenAtTheSameRevision() throws Exception {
+        withPlugin(
+                (plugin, site) -> {
+                    HttpRequest slow = request("/article.html");
+                    assertNull(plugin.readPublicPage(slow));
+                    plugin.cachePublicPage(slow, "first");
+                    assertTrue(plugin.startWithinBudget(budget()));
+                    var article = plugin.getCacheFile("/article.html").toPath();
+                    var expected = Files.readAllBytes(article);
+                    plugin.cachePublicPage(slow, "first");
+                    assertArrayEquals(expected, Files.readAllBytes(article));
+                    Files.write(article, new byte[expected.length]);
+                    assertNull(plugin.readPublicPage(request("/article.html")));
+                    Files.writeString(article, "truncated");
+                    assertNull(plugin.readPublicPage(request("/article.html")));
+                    assertNotNull(plugin.readPublicPage(request("/")));
+                    assertNull(plugin.readPublicPage(request("/"), () -> "other-instance"));
+                    assertFalse(Files.exists(article));
+                    assertFalse(plugin.getCacheFile("/index.html").exists());
+                });
+    }
+
+    @Test
+    public void staleRevisionCheckCannotRetireNewlyPublishedPages() throws Exception {
+        withPlugin(
+                (plugin, site) -> {
+                    HttpRequest late = request("/article.html");
+                    assertNull(
+                            plugin.readPublicPage(
+                                    late,
+                                    () -> {
+                                        plugin.invalidatePublicPages();
+                                        HttpRequest fresh = request("/article.html");
+                                        assertNull(plugin.readPublicPage(fresh, () -> "current"));
+                                        plugin.cachePublicPage(fresh, "current article");
+                                        return "old";
+                                    }));
+                    plugin.cachePublicPage(late, "outdated article");
+                    assertArrayEquals(
+                            "current article".getBytes(StandardCharsets.UTF_8),
+                            plugin.readPublicPage(request("/article.html"), () -> "current"));
+                });
+    }
+
+    @Test
+    public void failedRemovalDisablesReadsAndIsRetriedOnTheNextRefresh() throws Exception {
+        withPlugin(
+                (plugin, site) -> {
+                    var request = request("/extra.html");
+                    assertNull(plugin.readPublicPage(request));
+                    plugin.cachePublicPage(request, "old");
+                    Path page = plugin.getCacheFile("/extra.html").toPath();
+                    Files.delete(page);
+                    Files.createDirectory(page);
+                    Path kept = Files.writeString(page.resolve("busy"), "busy");
+                    plugin.invalidatePublicPages();
+                    Files.delete(kept);
+                    Files.delete(page);
+                    Files.writeString(page, "old");
+                    assertNull(plugin.readPublicPage(request("/extra.html"), () -> null));
+                    assertTrue(plugin.startWithinBudget(budget()));
+                    assertFalse(Files.exists(page));
+                });
+    }
+
+    @Test
+    public void withdrawalWhileRenderingPreventsInstallation() throws Exception {
+        withPlugin(
+                (plugin, site) -> {
+                    var fence =
+                            new StaticGenerationBudget(
+                                    ExecutionDeadline.afterMillis(5000),
+                                    () -> {
+                                        if (!plugin.getHandleStatusPageMap().isEmpty())
+                                            plugin.invalidatePublicPages();
+                                    });
+                    assertThrows(java.io.IOException.class, () -> plugin.startWithinBudget(fence));
+                    assertFalse(plugin.getCacheFile("/index.html").exists());
+                    assertFalse(plugin.getCacheFile("/version.txt").exists());
+                    assertTrue(plugin.startWithinBudget(budget()));
+                });
+    }
 
     @Test
     public void boundedGenerationCopiesTemplateAndRendersPagesBeforeVersion() throws Exception {
@@ -141,7 +281,7 @@ public class BlogPageStaticSitePluginTest {
             ServerConfig server = new ServerConfig();
             server.setPort(18080);
             server.setContextPath("");
-            server.addInterceptor(Pages.class);
+            server.addInterceptor(bounded ? Pages.class : UnboundedPages.class);
             ApplicationContext context = new ApplicationContext(server);
             context.init();
             plugin =
@@ -165,6 +305,13 @@ public class BlogPageStaticSitePluginTest {
         void run(BlogPageStaticSitePlugin plugin, PublicWebSiteInfo site) throws Exception;
     }
 
+    public static class UnboundedPages implements Interceptor {
+        @Override
+        public boolean doInterceptor(HttpRequest request, HttpResponse response) {
+            return render(request, response);
+        }
+    }
+
     public static class Pages implements Interceptor {
         @Override
         public boolean doInterceptor(HttpRequest request, HttpResponse response) {
@@ -172,11 +319,15 @@ public class BlogPageStaticSitePluginTest {
             if (!(value instanceof StaticGenerationBudget))
                 throw new IllegalStateException("Static generation lost its budget");
             ((StaticGenerationBudget) value).check();
-            if (request.getUri().equals("/error/404.html"))
-                response.write(
-                        new ByteArrayInputStream("missing".getBytes(StandardCharsets.UTF_8)), 404);
-            else response.renderHtmlStr("<a href=\"/article.html\">article</a>");
-            return false;
+            return render(request, response);
         }
+    }
+
+    private static boolean render(HttpRequest request, HttpResponse response) {
+        if (request.getUri().equals("/error/404.html"))
+            response.write(
+                    new ByteArrayInputStream("missing".getBytes(StandardCharsets.UTF_8)), 404);
+        else response.renderHtmlStr("<a href=\"/article.html\">article</a>");
+        return false;
     }
 }

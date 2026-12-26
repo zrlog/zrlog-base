@@ -54,31 +54,30 @@ public class UpgradeService {
         if (Objects.isNull(plugin)) {
             return upgradeNoticeService.getNotice();
         }
+        Long checkedAt = null;
         if (fetchAble) {
-            plugin.getLastVersion(true);
+            Version fetched = plugin.getLastVersion(true);
             if (plugin.isLastCheckFailed()) {
                 throw new CheckUpgradeVersionException();
             }
-            CheckVersionResponse storedResponse = upgradeNoticeService.getNotice();
-            if (Objects.nonNull(storedResponse.getVersion())) {
-                return storedResponse;
+            if (fetched != null) {
+                checkedAt = System.currentTimeMillis();
             }
         }
-        CheckVersionResponse storedResponse = upgradeNoticeService.getNotice();
-        if (Objects.nonNull(storedResponse.getVersion())) {
-            return storedResponse;
+        CheckVersionResponse response = upgradeNoticeService.getNotice();
+        if (response.getVersion() == null) {
+            Version version = plugin.getLastVersion(false);
+            if (version != null) {
+                response.setUpgrade(
+                        ZrLogUtil.greatThenCurrentVersion(
+                                version.getBuildId(),
+                                version.getBuildDate(),
+                                version.getVersion()));
+                response.setVersion(version);
+            }
         }
-        CheckVersionResponse checkVersionResponse = new CheckVersionResponse();
-        Version version = plugin.getLastVersion(false);
-        if (Objects.isNull(version)) {
-            checkVersionResponse.setUpgrade(false);
-            return checkVersionResponse;
-        }
-        checkVersionResponse.setUpgrade(
-                ZrLogUtil.greatThenCurrentVersion(
-                        version.getBuildId(), version.getBuildDate(), version.getVersion()));
-        checkVersionResponse.setVersion(version);
-        return checkVersionResponse;
+        response.setCheckedAt(checkedAt);
+        return response;
     }
 
     public PreCheckVersionResponse getPreCheckVersionResponse(

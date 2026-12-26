@@ -13,8 +13,6 @@ import com.zrlog.util.ZrLogUtil;
 import java.io.IOException;
 import java.net.URISyntaxException;
 import java.text.ParseException;
-import java.text.SimpleDateFormat;
-import java.util.Date;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TimerTask;
@@ -67,8 +65,7 @@ public class UpdateVersionTimerTask extends TimerTask {
         return lastCheckFailed;
     }
 
-    private String getChangeLog(
-            String version, Date releaseDate, String buildId, Map<String, Object> res) {
+    private String getChangeLog(String version, String buildId, Map<String, Object> res) {
         try {
             String changeLogMd =
                     HttpUtil.getInstance()
@@ -96,9 +93,7 @@ public class UpdateVersionTimerTask extends TimerTask {
         String changeUrl = "https://github.com/" + uriPath;
         return "### "
                 + version
-                + " ("
-                + new SimpleDateFormat("yyyy-MM-dd HH:mm").format(releaseDate)
-                + ")\n"
+                + "\n"
                 + res.get("upgrade.result.noChangeLog")
                 + "\n["
                 + uriPath
@@ -157,11 +152,7 @@ public class UpdateVersionTimerTask extends TimerTask {
         selected.setChangeLog(
                 lang == null || resources == null
                         ? ""
-                        : getChangeLog(
-                                selected.getVersion(),
-                                selected.getBuildDate(),
-                                selected.getBuildId(),
-                                resources));
+                        : getChangeLog(selected.getVersion(), selected.getBuildId(), resources));
         return result;
     }
 

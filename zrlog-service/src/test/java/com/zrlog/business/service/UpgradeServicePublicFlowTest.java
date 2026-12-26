@@ -55,6 +55,29 @@ public class UpgradeServicePublicFlowTest {
 
         assertFalse(response.getUpgrade());
         assertNull(response.getVersion());
+        assertNull(response.getPublishedAt());
+        assertNull(response.getCheckedAt());
+    }
+
+    @Test
+    public void shouldDistinguishReleaseTimeFromSuccessfulCheckTime() {
+        Version version = futureVersion("99.0.0");
+        long publishedAt = java.time.Instant.parse("2099-01-01T00:15:31.123Z").toEpochMilli();
+        version.setBuildDate(new Date(publishedAt));
+        version.setReleaseDate("2099-01-01 08:15");
+        var plugin = new FakeUpdateVersionInfoPlugin(version, null);
+        var service = new TestableUpgradeService(false, false, false, true);
+
+        long start = System.currentTimeMillis();
+        var fresh = service.getPreCheckVersionResponse(true, plugin);
+        assertEquals(Long.valueOf(publishedAt), fresh.getPublishedAt());
+        assertTrue(fresh.getCheckedAt() >= start);
+        assertTrue(fresh.getCheckedAt() <= System.currentTimeMillis());
+        assertEquals("2099-01-01 08:15", fresh.getVersion().getReleaseDate());
+
+        var cached = service.getCheckVersionResponse(false, plugin);
+        assertEquals(fresh.getPublishedAt(), cached.getPublishedAt());
+        assertNull(cached.getCheckedAt());
     }
 
     @Test

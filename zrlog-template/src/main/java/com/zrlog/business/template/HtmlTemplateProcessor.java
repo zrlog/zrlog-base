@@ -5,6 +5,7 @@ import com.hibegin.common.util.SecurityUtils;
 import com.hibegin.common.util.http.handle.CloseResponseHandle;
 import com.hibegin.http.HttpMethod;
 import com.hibegin.http.server.api.HttpRequest;
+import com.zrlog.blog.web.util.WebTools;
 import com.zrlog.business.plugin.PluginCorePlugin;
 import com.zrlog.business.plugin.StaticGenerationBudget;
 import com.zrlog.common.vo.AdminTokenVO;
@@ -63,11 +64,11 @@ public class HtmlTemplateProcessor {
                 execution instanceof StaticGenerationBudget
                         ? (StaticGenerationBudget) execution
                         : null;
-        this.baseUrl = request.getContextPath() + "/";
+        this.baseUrl = WebTools.getHomeUrl(request);
         this.request = request;
         this.adminTokenVO = adminTokenVO;
         this.startTime = request.getCreateTime();
-        this.staticResourceBaseUrl = staticResourceBaseUrl + request.getContextPath();
+        this.staticResourceBaseUrl = staticResourceBaseUrl + baseUrl.substring(1);
     }
 
     private void handlePluginTag(Document document, Map<String, String> replaceMap) {

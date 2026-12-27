@@ -221,6 +221,39 @@ public class BaseDataDbServiceDatabaseTest {
     }
 
     @Test
+    public void withdrawalRetiresSidebarsBeforeRefreshAndSurvivesRestart() throws Exception {
+        try (var db = ZrLogTestDatabase.open(databaseType)) {
+            seedContent(db);
+            CacheService writer =
+                    DaggerDataComponent.factory().create(db::dataSource, () -> true).cache();
+            CacheService other =
+                    DaggerDataComponent.factory().create(db::dataSource, () -> true).cache();
+            assertEquals(2, writer.getInitData().getHotLogs().size());
+            assertEquals(2, other.getInitData().getHotLogs().size());
+            db.execute("UPDATE log SET privacy=true WHERE logId=2");
+            new WebSiteRepository(db.dataSource()).updateByKV("article_visibility", "withdrawn");
+            writer.invalidatePublicArticles();
+            assertTrue(writer.getInitData().getHotLogs().isEmpty());
+            assertTrue(writer.getInitData().getTypeHotLogs().isEmpty());
+            assertEquals("ZrLog Test", writer.getPublicWebSiteInfo().getTitle());
+            assertEquals("Home", writer.getInitData().getLogNavs().get(0).getNavName());
+            assertNull(writer.cachedPublicVisibility());
+            // The shared persisted snapshot still contains the old title.
+            CacheService restarted =
+                    DaggerDataComponent.factory().create(db::dataSource, () -> true).cache();
+            assertEquals(1, restarted.getInitData().getHotLogs().size());
+            assertEquals("First", restarted.getInitData().getHotLogs().get(0).getTitle());
+            var warm = DaggerDataComponent.factory().create(db::dataSource, () -> true).cache();
+            assertEquals("withdrawn", warm.cachedPublicVisibility());
+            assertEquals(restarted.getInitData().getVersion(), warm.getInitData().getVersion());
+            assertEquals(2, other.getInitData().getHotLogs().size());
+            other.refreshInitData();
+            assertEquals("withdrawn", other.cachedPublicVisibility());
+            assertEquals(1, other.getInitData().getTypeHotLogs().get(0).getLogs().size());
+        }
+    }
+
+    @Test
     public void shouldRefreshAndPersistCacheInitDataThroughWebsiteTable() throws Exception {
         try (ZrLogTestDatabase db = ZrLogTestDatabase.open(databaseType)) {
             seedContent(db);

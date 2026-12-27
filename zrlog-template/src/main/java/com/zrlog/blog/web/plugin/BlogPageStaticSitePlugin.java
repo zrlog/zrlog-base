@@ -3,6 +3,7 @@ package com.zrlog.blog.web.plugin;
 import com.hibegin.common.BaseLockObject;
 import com.hibegin.common.dao.ResultValueConvertUtils;
 import com.hibegin.common.util.*;
+import com.hibegin.http.server.api.HttpRequest;
 import com.hibegin.http.server.util.PathUtil;
 import com.zrlog.business.plugin.StaticGenerationBudget;
 import com.zrlog.business.plugin.StaticSitePlugin;
@@ -18,6 +19,8 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -41,28 +44,24 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     private final ExecutorService executorService = Executors.newFixedThreadPool(4);
     private final List<File> cacheFiles = new CopyOnWriteArrayList<>();
     private final String favicon = "/favicon.ico";
-    private final java.util.concurrent.atomic.AtomicLong visibility =
-            new java.util.concurrent.atomic.AtomicLong();
-    private volatile long renderedVisibility;
     private final Supplier<String> sharedVisibility;
-    private volatile String renderedRevision;
     private volatile String publishedVersion;
-    private volatile java.util.Set<java.nio.file.Path> published = java.util.Set.of();
+    private final PublicPageCache pages = new PublicPageCache();
+    // Both generators hold the existing generation lock, including final installation.
+    private Object batchGeneration;
 
     @Override
     public java.util.Set<java.nio.file.Path> publishedPages() {
-        return published;
+        return pages.paths();
     }
 
     @Override
-    public void publishedPages(java.util.Set<java.nio.file.Path> pages) {
-        published = pages;
-    }
-
-    @Override
-    public void publishedPages(java.util.Set<java.nio.file.Path> pages, String version) {
-        publishedPages(pages);
+    public String publishPages(
+            Map<Path, Path> staged, StaticGenerationBudget budget, Publication publication)
+            throws IOException {
+        String version = pages.publish(batchGeneration, staged, budget, publication);
         publishedVersion = version;
+        return version;
     }
 
     @Override
@@ -72,8 +71,7 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     }
 
     @Override
-    public String deliveryVersionWithinBudget(StaticGenerationBudget budget)
-            throws java.io.IOException {
+    public String deliveryVersionWithinBudget(StaticGenerationBudget budget) throws IOException {
         budget.check();
         String version = publishedVersion;
         return version == null
@@ -83,7 +81,7 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
 
     @Override
     public void invalidatePublicPages() {
-        visibility.incrementAndGet();
+        pages.invalidate();
     }
 
     public boolean canServeCache() {
@@ -91,7 +89,23 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     }
 
     public boolean canServeCache(String revision) {
-        return renderedVisibility == visibility.get() && Objects.equals(renderedRevision, revision);
+        return pages.matches(revision);
+    }
+
+    public byte[] readPublicPage(HttpRequest request) {
+        return readPublicPage(request, sharedVisibility);
+    }
+
+    public byte[] readPublicPage(HttpRequest request, Supplier<String> visibility) {
+        return pages.read(request, pagePath(request), visibility);
+    }
+
+    public void cachePublicPage(HttpRequest request, String html) {
+        pages.write(request, pagePath(request), html);
+    }
+
+    private Path pagePath(HttpRequest request) {
+        return loadCacheFile(request).toPath().toAbsolutePath().normalize();
     }
 
     public BlogPageStaticSitePlugin(
@@ -109,7 +123,6 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
             Supplier<FaviconBase64DTO> faviconSource,
             Supplier<String> sharedVisibility) {
         this.sharedVisibility = Objects.requireNonNull(sharedVisibility);
-        this.renderedRevision = "";
         this.renderer = Objects.requireNonNull(renderer);
         this.faviconSource = Objects.requireNonNull(faviconSource);
         this.site = Objects.requireNonNull(site);
@@ -261,11 +274,10 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     }
 
     private void doGenerator() {
-        long generation = visibility.get();
         if (isDisabled()) {
             return;
         }
-        String revision = sharedVisibility.get();
+        batchGeneration = pages.begin(sharedVisibility.get());
         PublicWebSiteInfo webSite = site.get();
         refreshFavicon();
         handleRobotsTxt(webSite);
@@ -281,8 +293,6 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
                 new ByteArrayInputStream(("/* " + notFindFile() + " 404").getBytes()),
                 "/_redirects");
         doFetch(renderer);
-        renderedRevision = revision;
-        renderedVisibility = generation;
     }
 
     @Override
@@ -311,8 +321,7 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
         try {
             budget.check();
             if (isDisabled()) return true;
-            long generation = visibility.get();
-            String revision = sharedVisibility.get();
+            batchGeneration = pages.begin(sharedVisibility.get());
             cacheFiles.clear();
             PublicWebSiteInfo webSite = site.get();
             FaviconBase64DTO icon = faviconSource.get();
@@ -347,8 +356,6 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
                     "/_redirects",
                     budget);
             doFetchWithinBudget(renderer, budget);
-            renderedRevision = revision;
-            renderedVisibility = generation;
             return true;
         } finally {
             lock.unlock();
@@ -402,6 +409,8 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
 
     @Override
     public boolean stop() {
+        // Let accepted page futures finish so the current batch can complete or roll back.
+        executorService.shutdown();
         return true;
     }
 

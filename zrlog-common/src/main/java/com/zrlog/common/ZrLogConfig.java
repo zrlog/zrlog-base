@@ -49,6 +49,8 @@ public abstract class ZrLogConfig extends AbstractServerConfig {
     protected final File dbPropertiesFile;
     protected final ServerConfig serverConfig;
     private final Object stopMonitor = new Object();
+    private final Object pluginLifecycle = new Object();
+    private volatile Thread pluginStarter;
     protected DataSourceWrapper dataSource;
     protected ZrLogHttpRequestListener zrLogHttpRequestListener = new ZrLogHttpRequestListener();
     private volatile boolean stopped;
@@ -246,6 +248,10 @@ public abstract class ZrLogConfig extends AbstractServerConfig {
 
     private void stopSharedResources() {
         try {
+            // The readiness poll uses the shared HTTP client. Cancel it before closing the client.
+            synchronized (pluginLifecycle) {
+                cancelPluginStartup();
+            }
             for (WebSetup webSetup : webSetups) {
                 webSetup.stop();
             }
@@ -390,27 +396,63 @@ public abstract class ZrLogConfig extends AbstractServerConfig {
 
     /** 调用了该方法，主要用于启动插件功能，以及相应的 ZrLog 插件服务。 */
     public void startPlugins(boolean async) {
-        if (!isInstalled()) {
+        List<IPlugin> snapshot;
+        // A request can finish installation while stop() is draining the request executor.
+        // Never take stopMonitor here or hold pluginLifecycle during plugin startup.
+        synchronized (pluginLifecycle) {
+            if (stopped || !isInstalled()) {
+                return;
+            }
+            cancelPluginStartup();
+            plugins.forEach(IPlugin::stop);
+            plugins.clear();
+            plugins.addAll(getBasePluginList());
+            webSetups.forEach(e -> plugins.addAll(e.getPlugins()));
+            snapshot = List.copyOf(plugins);
+            if (async) {
+                pluginStarter = ThreadUtils.unstarted(() -> startPlugin(snapshot, true));
+                pluginStarter.start();
+                return;
+            }
+        }
+        startPlugin(snapshot, false);
+    }
+
+    private void cancelPluginStartup() {
+        Thread starter = pluginStarter;
+        pluginStarter = null;
+        if (starter == null || starter == Thread.currentThread() || !starter.isAlive()) {
             return;
         }
-        this.plugins.forEach(IPlugin::stop);
-        this.plugins.clear();
-        this.plugins.addAll(getBasePluginList());
-        this.webSetups.forEach(e -> plugins.addAll(e.getPlugins()));
-        if (async) {
-            ThreadUtils.start(this::startPlugin);
-        } else {
-            startPlugin();
+        starter.interrupt();
+        try {
+            starter.join(1000);
+            if (starter.isAlive()) {
+                LOGGER.warning("Plugin startup did not finish after cancellation");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         }
     }
 
-    private void startPlugin() {
-        for (IPlugin plugin : plugins) {
+    private boolean startupCancelled(boolean async) {
+        return stopped || (async && Thread.currentThread() != pluginStarter);
+    }
+
+    private void startPlugin(List<IPlugin> snapshot, boolean async) {
+        for (IPlugin plugin : snapshot) {
+            if (startupCancelled(async)) {
+                return;
+            }
             if (!plugin.autoStart()) {
                 continue;
             }
             if (plugin.isStarted()) {
                 continue;
+            }
+            // A readiness hook may have blocked and consumed the cancellation interrupt.
+            if (startupCancelled(async)) {
+                return;
             }
             try {
                 plugin.start();

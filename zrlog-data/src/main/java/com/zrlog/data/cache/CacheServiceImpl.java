@@ -35,9 +35,12 @@ import java.util.logging.Logger;
 public class CacheServiceImpl implements CacheService {
     private static final Logger LOGGER = LoggerUtil.getLogger(CacheServiceImpl.class);
 
+    private static final long VISIBILITY_INTERVAL = TimeUnit.MINUTES.toNanos(5);
     private final AtomicLong version;
     // Only snapshots loaded by this process cover local writes.
     private volatile long loadedVersion;
+    // Guarded by this. Ordinary refreshes can share a read, withdrawals must fence it out.
+    private long invalidatedVersion;
     private final BooleanSupplier installed;
     private final DistributedLock lock;
     private final jakarta.inject.Provider<WebSiteRepository> websites;
@@ -47,8 +50,11 @@ public class CacheServiceImpl implements CacheService {
     private final BaseDataDbService baseData;
     private final WebsiteCacheService websiteCache;
     private volatile BaseDataInitVO cacheInit;
-    // A persisted startup snapshot has no proof it postdates a withdrawal.
     private volatile String cachedVisibility = "";
+    // The shared maintenance job may run on another host. One visitor per interval
+    // checks on behalf of this process; other visitors keep using the local snapshot.
+    private final AtomicLong nextVisibilityCheck =
+            new AtomicLong(System.nanoTime() + VISIBILITY_INTERVAL);
 
     @Inject
     public CacheServiceImpl(
@@ -72,16 +78,33 @@ public class CacheServiceImpl implements CacheService {
         long versionStart =
                 Long.parseLong(new SimpleDateFormat("yyyyMMddHHmmss").format(new Date()) + "00000");
         this.version = new AtomicLong(versionStart);
-        String dbCache;
+        StartupData.Snapshot startup;
         try {
-            dbCache = startupData.takeCache();
+            startup = startupData.takeCache();
         } catch (SQLException e) {
             throw new DAOException(e);
         }
-        if (StringUtils.isNotEmpty(dbCache)) {
-            this.cacheInit = websiteCache.decodeJson(CACHE_KEY, dbCache, BaseDataInitVO.class);
+        if (startup.visibility == null) {
+            BaseDataInitVO previous =
+                    websiteCache.decodeJson(CACHE_KEY, startup.cache, BaseDataInitVO.class);
+            cachedVisibility = null;
+            cacheInit = previous != null ? previous.withoutArticles() : loadWithoutArticles();
         } else {
-            this.cacheInit = getInitData();
+            this.cacheInit = websiteCache.decodeInitData(startup);
+            if (cacheInit != null) cachedVisibility = startup.visibility;
+            else if (StringUtils.isEmpty(startup.cache) || !startup.visibility.isEmpty())
+                this.cacheInit = getInitData();
+        }
+    }
+
+    private BaseDataInitVO loadWithoutArticles() {
+        ExecutorService executor = ThreadUtils.newFixedThreadPool(10);
+        try {
+            BaseDataInitVO site = baseData.queryCacheInit(executor).withoutArticles();
+            site.setVersion(version.incrementAndGet());
+            return site;
+        } finally {
+            executor.shutdown();
         }
     }
 
@@ -102,6 +125,7 @@ public class CacheServiceImpl implements CacheService {
 
     @Override
     public BaseDataInitVO getInitData() {
+        if (cacheInit != null) cachedPublicVisibility();
         return getInitData(false);
     }
 
@@ -119,21 +143,54 @@ public class CacheServiceImpl implements CacheService {
     }
 
     @Override
+    public String cachedPublicVisibility() {
+        return cachedPublicVisibility(System.nanoTime());
+    }
+
+    String cachedPublicVisibility(long now) {
+        long next = nextVisibilityCheck.get();
+        if (now - next >= 0 && nextVisibilityCheck.compareAndSet(next, now + VISIBILITY_INTERVAL)) {
+            try {
+                ensurePublicVisibility();
+            } catch (RuntimeException unavailable) {
+                LOGGER.warning("Public cache check deferred: " + unavailable.getMessage());
+            }
+        }
+        return cachedVisibility;
+    }
+
+    @Override
+    public synchronized void invalidatePublicArticles() {
+        invalidatedVersion = version.incrementAndGet();
+        discardArticles();
+    }
+
+    private void discardArticles() {
+        loadedVersion = 0;
+        cachedVisibility = null;
+        if (cacheInit != null) cacheInit = cacheInit.withoutArticles();
+    }
+
+    @Override
     public String ensurePublicVisibility() {
         if (!installed.getAsBoolean()) return "";
         String current = readVisibility();
         if (!current.equals(cachedVisibility)) {
-            synchronized (this) {
-                if (!current.equals(cachedVisibility)) {
-                    refreshInitData();
-                    current = readVisibility();
-                    if (!current.equals(cachedVisibility))
-                        throw new IllegalStateException(
-                                "Article visibility changed during refresh");
-                }
+            invalidatePublicArticles();
+            refreshInitData();
+            current = readVisibility();
+            if (!current.equals(cachedVisibility)) {
+                invalidatePublicArticles();
+                throw new IllegalStateException("Article visibility changed during refresh");
             }
         }
         return current;
+    }
+
+    // Called while holding this monitor, together with the snapshot update it protects.
+    private void checkVisibility(long loadingVersion) {
+        if (loadingVersion < invalidatedVersion)
+            throw new IllegalStateException("Article visibility changed during refresh");
     }
 
     private BaseDataInitVO getInitData(boolean cleanAble) {
@@ -159,14 +216,25 @@ public class CacheServiceImpl implements CacheService {
             ExecutorService executor = ThreadUtils.newFixedThreadPool(10);
             try {
                 String visibility = readVisibility();
+                synchronized (this) {
+                    checkVisibility(loadingVersion);
+                    if (!visibility.equals(cachedVisibility)) discardArticles();
+                }
                 BaseDataInitVO refreshed = baseData.queryCacheInit(executor);
                 refreshed.setVersion(loadingVersion);
-                cacheInit = refreshed;
-                cachedVisibility = visibility;
-                if (!websiteCache.putJson(CACHE_KEY, cacheInit)) {
+                synchronized (this) {
+                    checkVisibility(loadingVersion);
+                    cacheInit = refreshed;
+                    cachedVisibility = visibility;
+                    nextVisibilityCheck.set(System.nanoTime() + VISIBILITY_INTERVAL);
+                }
+                if (!websiteCache.putInitData(refreshed, visibility)) {
                     LOGGER.severe("Save base data cache failed");
                 }
-                loadedVersion = loadingVersion;
+                synchronized (this) {
+                    checkVisibility(loadingVersion);
+                    loadedVersion = loadingVersion;
+                }
             } finally {
                 executor.shutdown();
                 if (Constants.debugLoggerPrintAble()) {

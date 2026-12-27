@@ -69,6 +69,7 @@ public class CacheRefreshService {
     }
 
     public void invalidatePublicPages() {
+        cacheService.invalidatePublicArticles();
         for (StaticSitePlugin site : staticSites.get()) {
             if (site.getType() == StaticSiteType.BLOG) site.invalidatePublicPages();
         }

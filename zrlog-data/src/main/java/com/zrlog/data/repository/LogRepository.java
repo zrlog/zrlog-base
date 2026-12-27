@@ -32,6 +32,10 @@ public class LogRepository extends BaseRepository<Log, Long> implements Serializ
             " from log l inner join user u on u.userId=l.userId"
                     + " inner join type t on t.typeId=l.typeId"
                     + " where l.rubbish=? and l.privacy=?";
+    private static final String VISITOR_METADATA =
+            "t.typeName,t.alias as typeAlias,u.userName,u.header";
+    private static final String COMMENT_COUNT =
+            "(select count(commentId) from comment where logId=l.logId) commentSize";
     private final DataSourceWrapper dataSource;
 
     @Inject
@@ -233,11 +237,20 @@ public class LogRepository extends BaseRepository<Log, Long> implements Serializ
     }
 
     public PageData<ArticleBasicDTO> findByTag(long page, long pageSize, String tag) {
-        return queryVisitorPage(
-                new PageRequestImpl(page, pageSize),
-                " and (l.keywords like ? or l.keywords like ? or l.keywords like ? or l.keywords=?)",
-                new Object[] {false, false, tag + ",%", "%," + tag + ",%", "%," + tag, tag},
-                false);
+        PageRequest request = new PageRequestImpl(page, pageSize);
+        String filter =
+                " and (l.keywords like ? or l.keywords like ? or l.keywords like ? or l.keywords=?)";
+        Object[] params = {false, false, tag + ",%", "%," + tag + ",%", "%," + tag, tag};
+        if (page < 1 || pageSize <= 0 || page > Long.MAX_VALUE / pageSize) {
+            return queryVisitorPage(request, filter, params, false);
+        }
+        // A short page gives the exact total unless the caller paged past the last row.
+        // Keep LIKE and collation in the database, including tags with wildcard characters.
+        String from = VISITOR_FROM + filter;
+        List<ArticleBasicDTO> rows = queryVisitorRows(request, from, params, false);
+        boolean lastPage = rows.size() < pageSize && (page == 1 || !rows.isEmpty());
+        long total = lastPage ? request.getOffset() + rows.size() : countArticles(from, params);
+        return articlePage(request, total, rows);
     }
 
     public PageData<ArticleBasicDTO> findByDate(long page, long pageSize, String yyyyMM) {
@@ -310,24 +323,25 @@ public class LogRepository extends BaseRepository<Log, Long> implements Serializ
             String from,
             Object[] params,
             java.util.function.Supplier<List<ArticleBasicDTO>> loadRows) {
-        PageData<ArticleBasicDTO> data = new PageData<>();
         if (page.getSize() <= 0) {
-            data.setTotalElements(countArticles(from, params));
-            data.setRows(new ArrayList<>());
-        } else {
-            ExecutorService executor = ThreadUtils.newFixedThreadPool(2);
-            try {
-                CompletableFuture<Long> total =
-                        CompletableFuture.supplyAsync(() -> countArticles(from, params), executor);
-                CompletableFuture<List<ArticleBasicDTO>> rows =
-                        CompletableFuture.supplyAsync(loadRows, executor);
-                CompletableFuture.allOf(total, rows).join();
-                data.setTotalElements(total.join());
-                data.setRows(rows.join());
-            } finally {
-                executor.shutdown();
-            }
+            return articlePage(page, countArticles(from, params), new ArrayList<>());
         }
+        ExecutorService executor = ThreadUtils.newFixedThreadPool(2);
+        try {
+            CompletableFuture<Long> total =
+                    CompletableFuture.supplyAsync(() -> countArticles(from, params), executor);
+            CompletableFuture<List<ArticleBasicDTO>> rows =
+                    CompletableFuture.supplyAsync(loadRows, executor);
+            CompletableFuture.allOf(total, rows).join();
+            return articlePage(page, total.join(), rows.join());
+        } finally {
+            executor.shutdown();
+        }
+    }
+
+    private PageData<ArticleBasicDTO> articlePage(
+            PageRequest page, long total, List<ArticleBasicDTO> rows) {
+        PageData<ArticleBasicDTO> data = new PageData<>(total, rows);
         data.setPage(page.getPage());
         data.setSize(
                 page instanceof UnPageRequestImpl
@@ -344,26 +358,29 @@ public class LogRepository extends BaseRepository<Log, Long> implements Serializ
     private List<ArticleBasicDTO> queryVisitorRows(
             PageRequest page, String from, Object[] params, boolean sticky) {
         String order = sticky ? "l.sticky desc,l.logId desc" : "l.logId desc";
-        // Select page IDs and joined metadata before reading bodies or counting comments. LIMIT
-        // keeps this derived table from being merged into the outer query by MySQL/SQLite.
-        String ids =
-                "select l.logId,t.typeName,t.alias as typeAlias,u.userName,u.header"
-                        + from
-                        + " order by "
-                        + order;
+        String selection = from + " order by " + order;
         List<Object> arguments = new ArrayList<>(Arrays.asList(params));
         if (page instanceof PageRequestImpl) {
-            ids += " limit ?,?";
+            selection += " limit ?,?";
             arguments.add(page.getOffset());
             arguments.add(page.getSize());
         }
-        String sql =
-                "select l.*,p.typeName,p.typeAlias,p.userName,p.header,"
-                        + "(select count(commentId) from comment where logId=l.logId) commentSize"
-                        + " from ("
-                        + ids
-                        + ") p inner join log l on l.logId=p.logId order by "
-                        + order;
+        String sql;
+        // H2 retains derived table plans across repeated exports on pooled connections.
+        String jdbcUrl = dataSource.getDataSourceProperties().getProperty("jdbcUrl", "");
+        if (jdbcUrl.startsWith("jdbc:h2:")) {
+            sql = "select l.*," + VISITOR_METADATA + "," + COMMENT_COUNT + selection;
+        } else {
+            // On MySQL/SQLite, select page IDs before reading bodies or counting comments.
+            sql =
+                    "select l.*,p.typeName,p.typeAlias,p.userName,p.header,"
+                            + COMMENT_COUNT
+                            + " from (select l.logId,"
+                            + VISITOR_METADATA
+                            + selection
+                            + ") p inner join log l on l.logId=p.logId order by "
+                            + order;
+        }
         try {
             return queryList(sql, ArticleBasicDTO.class, arguments.toArray());
         } catch (SQLException e) {

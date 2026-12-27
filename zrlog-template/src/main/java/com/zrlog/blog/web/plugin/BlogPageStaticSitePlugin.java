@@ -35,7 +35,7 @@ import java.util.stream.Collectors;
 public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSitePlugin {
 
     private static final Logger LOGGER = LoggerUtil.getLogger(BlogPageStaticSitePlugin.class);
-    private static final int HEXO_WORKERS = 4;
+    private static final int DEFAULT_WORKERS = 4;
     private static final int FREEMARKER_WORKERS = 20;
     private final StaticSiteRenderer renderer;
     private final Supplier<FaviconBase64DTO> faviconSource;
@@ -46,8 +46,8 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     private final ReentrantLock parseLock = new ReentrantLock();
     private final ThreadPoolExecutor executorService =
             new ThreadPoolExecutor(
-                    HEXO_WORKERS,
-                    HEXO_WORKERS,
+                    DEFAULT_WORKERS,
+                    DEFAULT_WORKERS,
                     0L,
                     TimeUnit.MILLISECONDS,
                     new LinkedBlockingQueue<>());
@@ -226,7 +226,7 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
 
     // The generation lock keeps the worker limit stable until the whole export has finished.
     private void configurePageWorkers(TemplateType type) {
-        int workers = type == TemplateType.STANDARD ? FREEMARKER_WORKERS : HEXO_WORKERS;
+        int workers = type == TemplateType.STANDARD ? FREEMARKER_WORKERS : DEFAULT_WORKERS;
         int current = executorService.getCorePoolSize();
         // ThreadPoolExecutor requires core <= maximum throughout a resize.
         if (workers > current) {

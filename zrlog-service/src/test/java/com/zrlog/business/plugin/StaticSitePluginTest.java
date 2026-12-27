@@ -663,6 +663,85 @@ public class StaticSitePluginTest {
     }
 
     @Test
+    public void parallelLinkDiscoveryPreservesVisitedPagesWithoutTheGlobalParseLock()
+            throws Exception {
+        var pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            TestStaticSitePlugin plugin =
+                    new TestStaticSitePlugin() {
+                        @Override
+                        public Lock getParseLock() {
+                            throw new AssertionError("A concurrent page map needs no parse lock");
+                        }
+
+                        @Override
+                        public Executor getExecutorService() {
+                            return pool;
+                        }
+                    };
+            for (int i = 0; i < 12; i++) {
+                String path = "/source-" + i + ".html";
+                plugin.handleStatusPageMap.put(path, StaticSitePlugin.HandleState.NEW);
+                StaticFetchInterceptor.pages.put(
+                        path, "<a href='/shared.html#part'>one</a><a href='" + path + "'>self</a>");
+            }
+            StaticFetchInterceptor.pages.put(
+                    "/shared.html", "<a href='/source-0.html'>already rendered</a>");
+            withSite(
+                    plugin,
+                    true,
+                    "blog.example.com",
+                    config -> {
+                        plugin.doFetch(renderer(config, StaticFetchInterceptor.class));
+                        assertEquals(13, plugin.handleStatusPageMap.size());
+                        for (var state : plugin.handleStatusPageMap.values()) {
+                            assertEquals(StaticSitePlugin.HandleState.HANDLED, state);
+                        }
+                        assertTrue(plugin.getCacheFile("/shared.html").isFile());
+                    });
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void linkDiscoveryKeepsTheParseLockForLegacyMaps() throws Exception {
+        ReentrantLock lock = new ReentrantLock();
+        Map<String, StaticSitePlugin.HandleState> pages =
+                new java.util.HashMap<>() {
+                    @Override
+                    public StaticSitePlugin.HandleState putIfAbsent(
+                            String uri, StaticSitePlugin.HandleState state) {
+                        assertTrue(lock.isHeldByCurrentThread());
+                        return super.putIfAbsent(uri, state);
+                    }
+                };
+        TestStaticSitePlugin plugin =
+                new TestStaticSitePlugin() {
+                    @Override
+                    public Map<String, HandleState> getHandleStatusPageMap() {
+                        return pages;
+                    }
+
+                    @Override
+                    public Lock getParseLock() {
+                        return lock;
+                    }
+                };
+        pages.put("/index.html", StaticSitePlugin.HandleState.NEW);
+        StaticFetchInterceptor.pages.put("/index.html", "<a href='/next.html'>next</a>");
+        withSite(
+                plugin,
+                true,
+                "blog.example.com",
+                config -> {
+                    plugin.doFetch(renderer(config, StaticFetchInterceptor.class));
+                    assertEquals(StaticSitePlugin.HandleState.HANDLED, pages.get("/next.html"));
+                    assertFalse(lock.isLocked());
+                });
+    }
+
+    @Test
     public void boundedFetchCompletesDiscoveredPagesOnTheCallingThread() throws Exception {
         TestStaticSitePlugin plugin =
                 new TestStaticSitePlugin() {

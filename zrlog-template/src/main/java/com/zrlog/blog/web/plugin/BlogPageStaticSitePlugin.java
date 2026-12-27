@@ -11,7 +11,6 @@ import com.zrlog.business.plugin.StaticSiteRenderer;
 import com.zrlog.business.plugin.type.StaticSiteType;
 import com.zrlog.business.service.TemplateInfoHelper;
 import com.zrlog.business.template.util.BlogResourceUtils;
-import com.zrlog.business.type.TemplateType;
 import com.zrlog.common.Constants;
 import com.zrlog.common.vo.PublicWebSiteInfo;
 import com.zrlog.common.vo.TemplateVO;
@@ -35,8 +34,6 @@ import java.util.stream.Collectors;
 public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSitePlugin {
 
     private static final Logger LOGGER = LoggerUtil.getLogger(BlogPageStaticSitePlugin.class);
-    private static final int DEFAULT_WORKERS = 4;
-    private static final int FREEMARKER_WORKERS = 20;
     private final StaticSiteRenderer renderer;
     private final Supplier<FaviconBase64DTO> faviconSource;
     private final Supplier<PublicWebSiteInfo> site;
@@ -44,13 +41,7 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     private final String contextPath;
     private final String defaultLang;
     private final ReentrantLock parseLock = new ReentrantLock();
-    private final ThreadPoolExecutor executorService =
-            new ThreadPoolExecutor(
-                    DEFAULT_WORKERS,
-                    DEFAULT_WORKERS,
-                    0L,
-                    TimeUnit.MILLISECONDS,
-                    new LinkedBlockingQueue<>());
+    private final ExecutorService executorService = Executors.newFixedThreadPool(4);
     private final List<File> cacheFiles = new CopyOnWriteArrayList<>();
     private final String favicon = "/favicon.ico";
     private final Supplier<String> sharedVisibility;
@@ -224,27 +215,12 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
         copyResourceToCacheFolder(favicon);
     }
 
-    // The generation lock keeps the worker limit stable until the whole export has finished.
-    private void configurePageWorkers(TemplateType type) {
-        int workers = type == TemplateType.STANDARD ? FREEMARKER_WORKERS : DEFAULT_WORKERS;
-        int current = executorService.getCorePoolSize();
-        // ThreadPoolExecutor requires core <= maximum throughout a resize.
-        if (workers > current) {
-            executorService.setMaximumPoolSize(workers);
-            executorService.setCorePoolSize(workers);
-        } else if (workers < current) {
-            executorService.setCorePoolSize(workers);
-            executorService.setMaximumPoolSize(workers);
-        }
-        LOGGER.info(() -> "Static blog export templateType=" + type + " workers=" + workers);
-    }
-
-    private void copyTemplateAssets(TemplateVO templateVO) {
+    private void copyTemplateAssets(String templatePath) {
+        TemplateVO templateVO = TemplateInfoHelper.loadTemplateVO(templatePath);
         if (Objects.isNull(templateVO)) {
             return;
         }
         if (templateVO.isClasspathTemplate()) {
-            String templatePath = templateVO.getTemplate();
             templateVO
                     .getStaticResources()
                     .forEach(
@@ -307,9 +283,7 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
         handleRobotsTxt(webSite);
         copyAssetsFiles();
         copyFaviconFile();
-        TemplateVO template = TemplateInfoHelper.loadTemplateVO(webSite.getTemplate());
-        configurePageWorkers(template == null ? null : template.getTemplateType());
-        copyTemplateAssets(template);
+        copyTemplateAssets(webSite.getTemplate());
         handleStatusPageMap.clear();
         // 从首页开始查找
         handleStatusPageMap.put(contextPath + "/", HandleState.NEW);

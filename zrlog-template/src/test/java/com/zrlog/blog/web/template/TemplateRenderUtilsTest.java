@@ -4,19 +4,26 @@ import static org.junit.Assert.*;
 
 import com.hibegin.http.server.api.HttpRequest;
 import com.hibegin.http.server.util.PathUtil;
+import com.zrlog.business.service.TemplateInfoHelper;
 import com.zrlog.business.template.HtmlTemplateProcessor;
+import com.zrlog.business.template.util.TemplateDownloadUtils;
 import com.zrlog.common.CacheService;
 import com.zrlog.common.cache.dto.LogNavDTO;
 import com.zrlog.common.cache.vo.BaseDataInitVO;
+import com.zrlog.common.exception.ArgsException;
 import com.zrlog.data.dto.ArticleDetailDTO;
 import com.zrlog.util.I18nUtil;
 import com.zrlog.util.StaticFileCacheUtils;
 import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.StringJoiner;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
@@ -50,6 +57,115 @@ public class TemplateRenderUtilsTest {
                             }
                             return null;
                         });
+    }
+
+    private static void archive(String template, String key) throws Exception {
+        Path zip = PathUtil.getStaticFile(template + ".zip").toPath();
+        Files.createDirectories(zip.getParent());
+        try (var out = new ZipOutputStream(Files.newOutputStream(zip))) {
+            for (var entry :
+                    Map.of(
+                                    "template.properties", "name=Archived\ndigest=Fixture\n",
+                                    "index.ftl", "Home",
+                                    "detail.ftl", "Article",
+                                    "language/i18n_zh_CN.properties", key + "=FromZip\n",
+                                    "style.css", "body{}")
+                            .entrySet()) {
+                out.putNextEntry(new ZipEntry(entry.getKey()));
+                out.write(entry.getValue().getBytes(StandardCharsets.UTF_8));
+                out.closeEntry();
+            }
+        }
+    }
+
+    @Test
+    public void previewOnlyInstallsAValidLocalArchiveAndPreservesUnrelatedFiles() throws Exception {
+        String previous = System.getProperty("sws.root.path");
+        String theme = "/include/templates/queued";
+        try {
+            System.setProperty("sws.root.path", folder.getRoot().getAbsolutePath());
+            Path target = PathUtil.getStaticFile(theme).toPath();
+            for (String unavailable : List.of(theme, theme + "/nested", "/other/path", "")) {
+                assertThrows(
+                        ArgsException.class,
+                        () -> TemplateDownloadUtils.preparePreviewTemplate(unavailable));
+            }
+            assertFalse(Files.exists(target));
+            Files.createDirectories(target.getParent());
+            Files.writeString(Path.of(target + ".zip"), "broken");
+            assertThrows(
+                    ArgsException.class, () -> TemplateDownloadUtils.preparePreviewTemplate(theme));
+            try (var files = Files.list(target.getParent())) {
+                assertEquals(1, files.count());
+            }
+            archive(theme, "fixtureRetry");
+            Files.createDirectory(target);
+            Path local = Files.writeString(target.resolve("detail.ftl"), "Customized");
+            assertThrows(
+                    ArgsException.class, () -> TemplateDownloadUtils.preparePreviewTemplate(theme));
+            assertEquals("Customized", Files.readString(local));
+            Files.delete(local);
+            TemplateDownloadUtils.preparePreviewTemplate(theme);
+            assertEquals("Article", Files.readString(local));
+        } finally {
+            if (previous == null) System.clearProperty("sws.root.path");
+            else System.setProperty("sws.root.path", previous);
+            StaticFileCacheUtils.getInstance().refreshCacheFileMap();
+        }
+    }
+
+    @Test
+    public void coldPreviewsExtractOnlyTheRequestedThemeBeforeLoadingItsMessages()
+            throws Exception {
+        String previous = System.getProperty("sws.root.path");
+        String active = "/include/templates/template-kernel";
+        String selected = "/include/templates/other-theme";
+        try {
+            System.setProperty("sws.root.path", folder.getRoot().getAbsolutePath());
+            archive(active, "fixtureArticleMessage");
+            archive(selected, "fixtureHomeMessage");
+            var init = new BaseDataInitVO();
+            init.getWebSite().setTemplate(active);
+            init.getWebSite().setLanguage("zh_CN");
+            var cache = cacheFor(init);
+            var articleRequest = request("", "example.com", "/api/admin/article/preview");
+            var article =
+                    TemplateRenderUtils.previewInfo(articleRequest, cache, new ArticleDetailDTO());
+            assertEquals("FromZip", article.get_res().get("fixtureArticleMessage"));
+            assertEquals(active, article.getTemplate());
+            assertEquals("Archived", TemplateInfoHelper.loadTemplateVO(active).getName());
+            assertTrue(
+                    StaticFileCacheUtils.getInstance().isCacheableByRequest(active + "/style.css"));
+            assertFalse(PathUtil.getStaticFile(selected).exists());
+
+            Path detail = PathUtil.getStaticFile(active + "/detail.ftl").toPath();
+            Files.writeString(detail, "Customized");
+            TemplateRenderUtils.previewInfo(articleRequest, cache, new ArticleDetailDTO());
+            assertEquals("Customized", Files.readString(detail));
+
+            var home =
+                    TemplateRenderUtils.homePreviewInfo(
+                            request("", "example.com", "/api/admin/template/previewConfig"),
+                            cache,
+                            selected,
+                            null,
+                            Map.of("accent", "blue"));
+            assertEquals("FromZip", home.get_res().get("fixtureHomeMessage"));
+            assertEquals("blue", home.get_res().get("accent"));
+            assertEquals(selected, home.getTemplate());
+            assertEquals(
+                    "Home",
+                    Files.readString(PathUtil.getStaticFile(selected + "/index.ftl").toPath()));
+            assertEquals(active, init.getWebSite().getTemplate());
+        } finally {
+            I18nUtil.removeI18n();
+            var messages = I18nUtil.getI18nVOCache().getBlog().get("zh_CN");
+            messages.remove("fixtureArticleMessage");
+            messages.remove("fixtureHomeMessage");
+            if (previous == null) System.clearProperty("sws.root.path");
+            else System.setProperty("sws.root.path", previous);
+            StaticFileCacheUtils.getInstance().refreshCacheFileMap();
+        }
     }
 
     @Test

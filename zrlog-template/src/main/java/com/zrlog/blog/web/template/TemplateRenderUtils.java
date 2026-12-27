@@ -14,6 +14,7 @@ import com.zrlog.blog.web.template.vo.BasePageInfo;
 import com.zrlog.blog.web.template.vo.NotFindPageVO;
 import com.zrlog.blog.web.util.WebTools;
 import com.zrlog.business.plugin.StaticSitePlugin;
+import com.zrlog.business.template.util.TemplateDownloadUtils;
 import com.zrlog.common.CacheService;
 import com.zrlog.common.Constants;
 import com.zrlog.common.cache.dto.LogNavDTO;
@@ -97,7 +98,9 @@ public class TemplateRenderUtils {
                 request, cacheService, templatePath, buildBasePageInfo(request, cacheService));
     }
 
-    private static BaseDataInitVO previewData(CacheService cacheService) {
+    private static BaseDataInitVO previewData(CacheService cacheService, String templatePath) {
+        // Cold starts may have only the archive. Resolve it before reading language and settings.
+        TemplateDownloadUtils.preparePreviewTemplate(templatePath);
         // Both sandboxed previews load theme assets from the application origin.
         var data = BeanUtil.convert(cacheService.getInitData(), BaseDataInitVO.class);
         data.getWebSite().setStaticResourceHost("");
@@ -106,9 +109,10 @@ public class TemplateRenderUtils {
 
     public static ArticleDetailPageVO previewInfo(
             HttpRequest request, CacheService cacheService, ArticleDetailDTO snapshot) {
-        ArticleDetailPageVO page = new ArticleDetailPageVO(snapshot, previewData(cacheService));
-        return templateInfo(
-                request, cacheService, cacheService.getPublicWebSiteInfo().getTemplate(), page);
+        String templatePath = cacheService.getPublicWebSiteInfo().getTemplate();
+        ArticleDetailPageVO page =
+                new ArticleDetailPageVO(snapshot, previewData(cacheService, templatePath));
+        return templateInfo(request, cacheService, templatePath, page);
     }
 
     public static ArticleListPageVO homePreviewInfo(
@@ -117,7 +121,7 @@ public class TemplateRenderUtils {
             String templatePath,
             PageData<ArticleBasicDTO> data,
             Map<String, Object> settings) {
-        var page = new ArticleListPageVO(data, previewData(cacheService));
+        var page = new ArticleListPageVO(data, previewData(cacheService, templatePath));
         templateInfo(request, cacheService, templatePath, page);
         page.get_res().putAll(settings);
         return page;

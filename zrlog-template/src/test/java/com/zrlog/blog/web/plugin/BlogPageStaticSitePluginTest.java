@@ -26,6 +26,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Rule;
@@ -277,6 +278,39 @@ public class BlogPageStaticSitePluginTest {
 
     private StaticGenerationBudget budget() {
         return new StaticGenerationBudget(ExecutionDeadline.afterMillis(5000), () -> {});
+    }
+
+    @Test
+    public void pageWorkersFollowTheActiveThemeAcrossExports() throws Exception {
+        withPlugin(
+                false,
+                (plugin, site) -> {
+                    String standard = site.getTemplate();
+                    String hexo = "/include/templates/another";
+                    Path root = PathUtil.getStaticFile(hexo).toPath();
+                    Files.createDirectories(root.resolve("source"));
+                    Files.writeString(root.resolve("package.json"), "{\"name\":\"another\"}");
+
+                    ThreadPoolExecutor workers = (ThreadPoolExecutor) plugin.getExecutorService();
+                    assertExportWorkers(plugin, workers, 20);
+                    site.setTemplate(hexo);
+                    assertExportWorkers(plugin, workers, 4);
+                    site.setTemplate(standard);
+                    assertExportWorkers(plugin, workers, 20);
+                    site.setTemplate("/include/templates/missing");
+                    assertExportWorkers(plugin, workers, 4);
+                    assertTrue(plugin.stop());
+                    assertTrue(workers.awaitTermination(2, TimeUnit.SECONDS));
+                });
+    }
+
+    private static void assertExportWorkers(
+            BlogPageStaticSitePlugin plugin, ThreadPoolExecutor workers, int expected) {
+        assertTrue(plugin.start());
+        assertSame(workers, plugin.getExecutorService());
+        assertEquals(expected, workers.getCorePoolSize());
+        assertEquals(expected, workers.getMaximumPoolSize());
+        assertTrue(plugin.getCacheFile("/article.html").isFile());
     }
 
     @Test

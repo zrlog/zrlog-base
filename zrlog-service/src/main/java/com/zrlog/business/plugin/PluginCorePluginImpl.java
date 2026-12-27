@@ -563,8 +563,7 @@ public class PluginCorePluginImpl extends BaseLockObject implements PluginCorePl
         if (!waitToStarted() || Objects.isNull(pluginServerBaseUrl)) {
             return false;
         }
-        refreshCacheWithRetry(EnvKit.isFaaSMode() ? Integer.MAX_VALUE : 5, cacheVersion);
-        return true;
+        return refreshCacheWithRetry(EnvKit.isFaaSMode() ? Integer.MAX_VALUE : 5, cacheVersion);
     }
 
     @Override
@@ -838,28 +837,30 @@ public class PluginCorePluginImpl extends BaseLockObject implements PluginCorePl
         return false;
     }
 
-    private void refreshCacheWithRetry(int retryCount, String cacheVersion) {
+    private boolean refreshCacheWithRetry(int retryCount, String cacheVersion) {
         try {
-            HttpUtil.getInstance()
-                    .getSuccessTextByUrl(
-                            pluginServerBaseUrl
-                                    + "/api/refreshCache?cacheVersion="
-                                    + cacheVersion
-                                    + "&token="
-                                    + token);
-        } catch (IOException | InterruptedException | URISyntaxException e) {
-            int rCount = retryCount - 1;
-            if (retryCount < 0) {
-                LOGGER.log(Level.SEVERE, "refresh plugin cache error ", e);
-                return;
+            while (!Thread.currentThread().isInterrupted()) {
+                try {
+                    HttpUtil.getInstance()
+                            .getSuccessTextByUrl(
+                                    pluginServerBaseUrl
+                                            + "/api/refreshCache?cacheVersion="
+                                            + cacheVersion
+                                            + "&token="
+                                            + token);
+                    return true;
+                } catch (IOException | URISyntaxException e) {
+                    if (retryCount-- < 0) {
+                        LOGGER.log(Level.SEVERE, "refresh plugin cache error ", e);
+                        return false;
+                    }
+                    pauseBeforeRefreshCacheRetry();
+                }
             }
-            try {
-                pauseBeforeRefreshCacheRetry();
-            } catch (InterruptedException ex) {
-                throw new RuntimeException(ex);
-            }
-            refreshCacheWithRetry(rCount, cacheVersion);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
         }
+        return false;
     }
 
     void pauseBeforeRefreshCacheRetry() throws InterruptedException {

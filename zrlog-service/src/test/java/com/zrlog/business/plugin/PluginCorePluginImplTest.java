@@ -1216,6 +1216,31 @@ public class PluginCorePluginImplTest {
     }
 
     @Test
+    public void interruptedRetryStopsDeliveryAndRestoresInterruptStatus() throws Exception {
+        var attempts = new AtomicInteger();
+        var plugin =
+                new PluginCorePluginImpl(
+                        new File("db.properties"),
+                        "/blog",
+                        () -> 19084,
+                        cacheService()::getPublicWebSiteInfo) {
+                    @Override
+                    void pauseBeforeRefreshCacheRetry() throws InterruptedException {
+                        attempts.incrementAndGet();
+                        throw new InterruptedException();
+                    }
+                };
+        setPluginServerBaseUrl(plugin, "http://127.0.0.1:1");
+        try {
+            assertFalse(plugin.refreshCache("cache-123", request(Collections.emptyMap())));
+            assertTrue(Thread.currentThread().isInterrupted());
+            assertEquals(1, attempts.get());
+        } finally {
+            Thread.interrupted();
+        }
+    }
+
+    @Test
     public void shouldRetryRefreshCacheUntilRetriesAreExhausted() throws Exception {
         AtomicInteger pauseCount = new AtomicInteger();
         PluginCorePluginImpl plugin =

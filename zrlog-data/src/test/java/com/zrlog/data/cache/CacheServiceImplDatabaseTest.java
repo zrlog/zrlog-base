@@ -2,6 +2,8 @@ package com.zrlog.data.cache;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
 import com.google.gson.Gson;
 import com.hibegin.common.dao.DataSourceWrapper;
@@ -17,6 +19,7 @@ import com.zrlog.data.repository.TagRepository;
 import com.zrlog.data.repository.TypeRepository;
 import com.zrlog.data.repository.UserRepository;
 import com.zrlog.data.repository.WebSiteRepository;
+import com.zrlog.data.service.DistributedLock;
 import com.zrlog.model.Tag;
 import com.zrlog.model.Type;
 import com.zrlog.model.User;
@@ -28,6 +31,9 @@ import java.lang.reflect.Field;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.Parameterized;
@@ -104,6 +110,56 @@ public class CacheServiceImplDatabaseTest {
         Field field = Unsafe.class.getDeclaredField("theUnsafe");
         field.setAccessible(true);
         return (T) ((Unsafe) field.get(null)).allocateInstance(type);
+    }
+
+    @Test
+    public void concurrentRefreshesSkipIntermediateQueriesWithoutReturningTheOldSnapshot()
+            throws Exception {
+        try (ZrLogTestDatabase db = ZrLogTestDatabase.open(databaseType)) {
+            var component = DaggerDataComponent.factory().create(db::dataSource, () -> true);
+            component
+                    .website()
+                    .insert(
+                            WebSiteRepository.entry(
+                                    StartupData.CACHE_KEY, new Gson().toJson(cachedInit()), ""));
+            var arrivals = new CountDownLatch(2);
+            var lock =
+                    new DistributedLock(component::website, "cache-test") {
+                        @Override
+                        public boolean tryLock(
+                                long timeout,
+                                TimeUnit unit,
+                                java.util.function.BooleanSupplier cancelled)
+                                throws InterruptedException {
+                            arrivals.countDown();
+                            assertTrue(arrivals.await(5, TimeUnit.SECONDS));
+                            return super.tryLock(timeout, unit, cancelled);
+                        }
+                    };
+            var service =
+                    new CacheServiceImpl(
+                            () -> true,
+                            component::website,
+                            component::type,
+                            component::tag,
+                            component::user,
+                            component.baseData(),
+                            component.websiteCache(),
+                            key -> lock,
+                            component.startupData());
+            assertEquals(Long.valueOf(123L), service.getInitData().getVersion());
+            var workers = Executors.newFixedThreadPool(2);
+            try {
+                var first = workers.submit(service::refreshInitData);
+                var second = workers.submit(service::refreshInitData);
+                var latest = first.get(10, TimeUnit.SECONDS);
+                assertTrue(latest.getVersion() > 123L);
+                assertSame(latest, second.get(10, TimeUnit.SECONDS));
+                assertSame(latest, service.getInitData());
+            } finally {
+                workers.shutdownNow();
+            }
+        }
     }
 
     @Test

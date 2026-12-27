@@ -50,7 +50,10 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.sql.SQLException;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
@@ -1324,6 +1327,115 @@ public class ServiceUtilityFallbackTest {
     }
 
     @Test
+    public void changesDuringDeliveryShareOneFollowUpAndWaitForItsSync() throws Exception {
+        var previous = setQueryDataSource(dataSource(new FakeQueryRunner()));
+        var checking = List.of(new CountDownLatch(1), new CountDownLatch(1));
+        var release = List.of(new CountDownLatch(1), new CountDownLatch(1));
+        List<String> notifications = new ArrayList<>();
+        FakePluginCorePlugin plugins =
+                new FakePluginCorePlugin() {
+                    @Override
+                    public boolean refreshCache(String version, HttpRequest request) {
+                        notifications.add(version);
+                        return super.refreshCache(version, request);
+                    }
+                };
+        FakeStaticSitePlugin site =
+                new FakeStaticSitePlugin() {
+                    int round;
+
+                    @Override
+                    public boolean isSynchronized(String scheme) {
+                        int current = round++;
+                        checking.get(current).countDown();
+                        try {
+                            return release.get(current).await(5, TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            throw new AssertionError(e);
+                        }
+                    }
+                };
+        FakeCacheService cache =
+                new FakeCacheService(0L, true, "blog.example.com") {
+                    long version;
+
+                    @Override
+                    public BaseDataInitVO refreshInitData() {
+                        var data = super.refreshInitData();
+                        data.setVersion(++version);
+                        return data;
+                    }
+                };
+        try {
+            applicationConfig = new CacheTestConfig(plugins, site, cache);
+            var service = cacheRefresh(cache);
+            var types = List.of(StaticSiteType.BLOG);
+            var first = service.updateCacheAsync(request("https"), types);
+            assertTrue(checking.get(0).await(3, TimeUnit.SECONDS));
+            List<CompletableFuture<Boolean>> changes = new ArrayList<>();
+            for (int i = 0; i < 10; i++)
+                changes.add(service.updateCacheAsync(request("https"), types));
+            assertEquals(11, cache.refreshInitDataCount);
+            assertEquals(1, site.startCount);
+            assertEquals(2, plugins.refreshCacheCount);
+            assertFalse(first.isDone());
+            release.get(0).countDown();
+            assertTrue(first.get(3, TimeUnit.SECONDS));
+            assertTrue(checking.get(1).await(3, TimeUnit.SECONDS));
+            for (var change : changes) assertFalse(change.isDone());
+            release.get(1).countDown();
+            for (var change : changes) assertTrue(change.get(3, TimeUnit.SECONDS));
+            assertEquals(2, site.startCount);
+            assertEquals(List.of("1", "static-version", "11", "static-version"), notifications);
+        } finally {
+            release.forEach(CountDownLatch::countDown);
+            restoreQueryDataSource(previous);
+        }
+    }
+
+    @Test
+    public void failedDeliveryNotificationDoesNotPollOrMarkVersionAndCanRetry() throws Exception {
+        var previous = setQueryDataSource(dataSource(new FakeQueryRunner()));
+        var polls = new AtomicInteger();
+        var site =
+                new FakeStaticSitePlugin() {
+                    @Override
+                    public boolean isSynchronized(String scheme) {
+                        polls.incrementAndGet();
+                        return true;
+                    }
+                };
+        var plugin =
+                new FakePluginCorePlugin() {
+                    boolean reject = true;
+
+                    @Override
+                    public boolean refreshCache(String version, HttpRequest request) {
+                        if ("static-version".equals(version) && reject) {
+                            reject = false;
+                            return false;
+                        }
+                        return true;
+                    }
+                };
+        try {
+            var cache = new FakeCacheService(99L, true, "blog.example.com");
+            applicationConfig = new CacheTestConfig(plugin, site, cache);
+            var service = cacheRefresh(cache);
+            var types = List.of(StaticSiteType.BLOG);
+            var failed = service.updateCacheAsync(request("https"), types);
+            assertThrows(
+                    java.util.concurrent.ExecutionException.class,
+                    () -> failed.get(3, TimeUnit.SECONDS));
+            assertEquals(0, polls.get());
+            assertTrue(service.updateCacheAsync(request("https"), types).get(3, TimeUnit.SECONDS));
+            assertEquals(1, polls.get());
+        } finally {
+            restoreQueryDataSource(previous);
+        }
+    }
+
+    @Test
     public void shouldRefreshStaticSiteCacheWithPluginCoreNotification() throws Exception {
         DataSourceWrapper previousDataSource = setQueryDataSource(null);
         FakeQueryRunner queryRunner = new FakeQueryRunner();
@@ -1343,7 +1455,7 @@ public class ServiceUtilityFallbackTest {
             assertTrue(refreshed);
             assertEquals(1, staticSitePlugin.startCount);
             assertEquals(1, pluginCorePlugin.startCount);
-            assertEquals(2, pluginCorePlugin.refreshCacheCount);
+            assertEquals(1, pluginCorePlugin.refreshCacheCount);
             assertEquals("static-version", pluginCorePlugin.lastCacheVersion);
             assertTrue(queryRunner.sql.startsWith("UPDATE `website` SET `value`=?"));
             assertEquals("static-version", queryRunner.params[0]);
@@ -1445,7 +1557,7 @@ public class ServiceUtilityFallbackTest {
 
             assertTrue(refreshed);
             assertEquals(1, staticSitePlugin.startCount);
-            assertEquals(2, pluginCorePlugin.refreshCacheCount);
+            assertEquals(1, pluginCorePlugin.refreshCacheCount);
         } finally {
             restoreQueryDataSource(previousDataSource);
         }
@@ -1470,7 +1582,7 @@ public class ServiceUtilityFallbackTest {
 
             assertEquals(1, cacheService.refreshInitDataCount);
             assertEquals(1, staticSitePlugin.startCount);
-            assertEquals(3, pluginCorePlugin.refreshCacheCount);
+            assertEquals(2, pluginCorePlugin.refreshCacheCount);
             assertEquals("static-version", pluginCorePlugin.lastCacheVersion);
         } finally {
             restoreQueryDataSource(previousDataSource);

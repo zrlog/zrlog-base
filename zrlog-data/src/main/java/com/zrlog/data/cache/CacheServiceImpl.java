@@ -28,7 +28,6 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Lock;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Logger;
 
@@ -37,8 +36,10 @@ public class CacheServiceImpl implements CacheService {
     private static final Logger LOGGER = LoggerUtil.getLogger(CacheServiceImpl.class);
 
     private final AtomicLong version;
+    // Only snapshots loaded by this process cover local writes.
+    private volatile long loadedVersion;
     private final BooleanSupplier installed;
-    private final Lock lock;
+    private final DistributedLock lock;
     private final jakarta.inject.Provider<WebSiteRepository> websites;
     private final jakarta.inject.Provider<TypeRepository> types;
     private final jakarta.inject.Provider<TagRepository> tags;
@@ -141,31 +142,31 @@ public class CacheServiceImpl implements CacheService {
             return cacheInit;
         }
         try {
-            try {
-                boolean locked = lock.tryLock(2, TimeUnit.MINUTES);
-                if (!locked) {
-                    LOGGER.warning("RefreshInitDataCache [" + version.get() + "] get lock missing");
-                }
-            } catch (InterruptedException e) {
-                throw new DAOException(e);
+            if (!lock.tryLock(2, TimeUnit.MINUTES, () -> loadedVersion >= expectVersion)) {
+                if (loadedVersion >= expectVersion) return cacheInit;
+                throw new IllegalStateException("Timed out waiting for the data refresh lock");
             }
-            if (!Objects.equals(version.get(), expectVersion)) {
-                if (Constants.debugLoggerPrintAble()) {
-                    LOGGER.info("Version skip " + version.get() + " -> " + expectVersion);
-                }
-                return cacheInit;
-            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DAOException(e);
+        }
+        try {
+            // The first lock holder reads for all writes already requested. Skip only when
+            // another reader actually loaded this version, never just because one is waiting.
+            if (loadedVersion >= expectVersion) return cacheInit;
+            long loadingVersion = version.get();
             long start = System.currentTimeMillis();
             ExecutorService executor = ThreadUtils.newFixedThreadPool(10);
             try {
                 String visibility = readVisibility();
                 BaseDataInitVO refreshed = baseData.queryCacheInit(executor);
-                refreshed.setVersion(expectVersion);
+                refreshed.setVersion(loadingVersion);
                 cacheInit = refreshed;
                 cachedVisibility = visibility;
                 if (!websiteCache.putJson(CACHE_KEY, cacheInit)) {
                     LOGGER.severe("Save base data cache failed");
                 }
+                loadedVersion = loadingVersion;
             } finally {
                 executor.shutdown();
                 if (Constants.debugLoggerPrintAble()) {

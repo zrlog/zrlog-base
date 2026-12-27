@@ -46,6 +46,7 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     private volatile long renderedVisibility;
     private final Supplier<String> sharedVisibility;
     private volatile String renderedRevision;
+    private volatile String publishedVersion;
     private volatile java.util.Set<java.nio.file.Path> published = java.util.Set.of();
 
     @Override
@@ -56,6 +57,28 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     @Override
     public void publishedPages(java.util.Set<java.nio.file.Path> pages) {
         published = pages;
+    }
+
+    @Override
+    public void publishedPages(java.util.Set<java.nio.file.Path> pages, String version) {
+        publishedPages(pages);
+        publishedVersion = version;
+    }
+
+    @Override
+    public String deliveryVersion() {
+        String version = publishedVersion;
+        return version == null ? StaticSitePlugin.super.deliveryVersion() : version;
+    }
+
+    @Override
+    public String deliveryVersionWithinBudget(StaticGenerationBudget budget)
+            throws java.io.IOException {
+        budget.check();
+        String version = publishedVersion;
+        return version == null
+                ? StaticSitePlugin.super.deliveryVersionWithinBudget(budget)
+                : version;
     }
 
     @Override
@@ -264,8 +287,14 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
 
     @Override
     public boolean start() {
-        lock.lock();
         try {
+            lock.lockInterruptibly();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("Static generation interrupted");
+        }
+        try {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
             cacheFiles.clear();
             doGenerator();
         } finally {

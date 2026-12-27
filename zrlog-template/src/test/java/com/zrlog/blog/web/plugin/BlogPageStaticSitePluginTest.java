@@ -11,6 +11,7 @@ import com.hibegin.http.server.config.ResponseConfig;
 import com.hibegin.http.server.config.ServerConfig;
 import com.hibegin.http.server.util.PathUtil;
 import com.zrlog.business.plugin.StaticGenerationBudget;
+import com.zrlog.business.plugin.StaticRenderContext;
 import com.zrlog.business.plugin.StaticSitePlugin;
 import com.zrlog.business.plugin.StaticSiteRenderer;
 import com.zrlog.common.vo.PublicWebSiteInfo;
@@ -21,13 +22,52 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Base64;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
 
 public class BlogPageStaticSitePluginTest {
     @Rule public TemporaryFolder folder = new TemporaryFolder();
+
+    @Test
+    public void interruptedStartPreservesPublishedFilesAndNextExportGetsFreshContext()
+            throws Exception {
+        withPlugin(
+                (plugin, site) -> {
+                    assertTrue(plugin.startWithinBudget(budget()));
+                    assertTrue(
+                            Files.readString(plugin.getCacheFile("/article.html").toPath())
+                                    .contains("</a>2"));
+                    String previous = plugin.deliveryVersion();
+                    var files = java.util.List.copyOf(plugin.getCacheFiles());
+                    assertFalse(files.isEmpty());
+                    Thread.currentThread().interrupt();
+                    try {
+                        assertThrows(CancellationException.class, plugin::start);
+                        assertTrue(Thread.currentThread().isInterrupted());
+                    } finally {
+                        Thread.interrupted();
+                    }
+                    assertEquals(files, plugin.getCacheFiles());
+                    assertEquals(
+                            "icon", Files.readString(plugin.getCacheFile("/favicon.ico").toPath()));
+                    plugin.getCacheFiles().clear();
+                    assertEquals(previous, plugin.deliveryVersion());
+                    assertEquals(previous, plugin.deliveryVersionWithinBudget(budget()));
+                    site.setRobotRuleContent("Disallow: /private");
+                    assertTrue(plugin.startWithinBudget(budget()));
+                    assertTrue(
+                            Files.readString(plugin.getCacheFile("/article.html").toPath())
+                                    .contains("</a>2"));
+                    assertNotEquals(previous, plugin.deliveryVersion());
+                    assertEquals(plugin.getSiteVersion(), plugin.deliveryVersion());
+                    assertEquals(
+                            "icon", Files.readString(plugin.getCacheFile("/favicon.ico").toPath()));
+                });
+    }
 
     @Test
     public void boundedGenerationCopiesTemplateAndRendersPagesBeforeVersion() throws Exception {
@@ -152,10 +192,14 @@ public class BlogPageStaticSitePluginTest {
             if (!(value instanceof StaticGenerationBudget))
                 throw new IllegalStateException("Static generation lost its budget");
             ((StaticGenerationBudget) value).check();
+            var context = StaticRenderContext.from(request);
+            var pages = context.resource(AtomicInteger.class, AtomicInteger::new);
             if (request.getUri().equals("/error/404.html"))
                 response.write(
                         new ByteArrayInputStream("missing".getBytes(StandardCharsets.UTF_8)), 404);
-            else response.renderHtmlStr("<a href=\"/article.html\">article</a>");
+            else
+                response.renderHtmlStr(
+                        "<a href=\"/article.html\">article</a>" + pages.incrementAndGet());
             return false;
         }
     }

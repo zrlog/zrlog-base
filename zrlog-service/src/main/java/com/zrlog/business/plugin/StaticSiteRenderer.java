@@ -53,6 +53,7 @@ public final class StaticSiteRenderer {
                         BaseStaticSitePlugin.STATIC_USER_AGENT,
                         requestConfig,
                         applicationContext);
+        if (batch != null) batch.context.attach(request);
         if (budget != null) request.getAttr().put(StaticGenerationBudget.REQUEST_ATTRIBUTE, budget);
         int acceptedStatus = uri.equals(plugin.notFindFile()) ? 404 : 200;
         try (BodySaveResponse response =

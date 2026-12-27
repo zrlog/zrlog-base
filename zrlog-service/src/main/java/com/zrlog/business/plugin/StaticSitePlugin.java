@@ -18,6 +18,7 @@ import com.zrlog.util.I18nUtil;
 import java.io.*;
 import java.time.Duration;
 import java.util.*;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
@@ -126,6 +127,7 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
             return;
         }
         try {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
             File file = PathUtil.getStaticFile(saveFilePath);
             file.getParentFile().mkdirs();
             byte[] binBytes;
@@ -138,6 +140,8 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
             if (Objects.equals(saveToCache, true)) {
                 saveToCacheFolder(new ByteArrayInputStream(binBytes), saveFilePath);
             }
+        } catch (CancellationException cancelled) {
+            throw cancelled;
         } catch (Exception e) {
             LOGGER.warning("Save favicon error " + e.getMessage());
         }
@@ -168,9 +172,21 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
     default String getSiteVersion() {
         StringBuilder sb = new StringBuilder();
         for (File file : new TreeSet<>(getCacheFiles())) {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
             sb.append(SecurityUtils.md5ByFile(file));
         }
         return Math.abs(sb.toString().hashCode()) + "";
+    }
+
+    /**
+     * Version of the completed export. Generators may retain it instead of rereading every file.
+     */
+    default String deliveryVersion() {
+        return getSiteVersion();
+    }
+
+    default String deliveryVersionWithinBudget(StaticGenerationBudget budget) throws IOException {
+        return getSiteVersionWithinBudget(budget);
     }
 
     String getVersionFileName();
@@ -192,7 +208,10 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
             String remoteSiteVersion =
                     HttpUtil.getInstance()
                             .getSuccessTextByUrl(versionFile + "?_t=" + System.currentTimeMillis());
-            return Objects.equals(getSiteVersion(), remoteSiteVersion);
+            return Objects.equals(deliveryVersion(), remoteSiteVersion);
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            return false;
         } catch (Exception e) {
             if (Constants.debugLoggerPrintAble()) {
                 LOGGER.severe("isSynchronized error, " + LoggerUtil.recordStackTraceMsg(e));
@@ -220,7 +239,7 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
         var deadline =
                 com.zrlog.util.ExecutionDeadline.afterMillis(remainingMillis).capMillis(10000);
         var budget = new StaticGenerationBudget(deadline, () -> {});
-        String expected = getSiteVersionWithinBudget(budget);
+        String expected = deliveryVersionWithinBudget(budget);
         var request =
                 java.net.http.HttpRequest.newBuilder(java.net.URI.create(url))
                         .timeout(Duration.ofMillis(Math.min(remainingMillis, 10000)))
@@ -260,16 +279,14 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
     }
 
     default void saveToCacheFolder(InputStream inputStream, String uri) {
-        if (!isStaticHtmlEnabled()) {
-            return;
-        }
-        File file = getCacheFile(uri);
-        if (!file.exists()) {
-            file.getParentFile().mkdirs();
-        }
-        try (FileOutputStream outputStream = new FileOutputStream(file)) {
-            inputStream.transferTo(outputStream);
-            inputStream.close();
+        try (InputStream source = inputStream) {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+            if (!isStaticHtmlEnabled()) return;
+            File file = getCacheFile(uri);
+            if (!file.exists()) file.getParentFile().mkdirs();
+            try (FileOutputStream outputStream = new FileOutputStream(file)) {
+                source.transferTo(outputStream);
+            }
             getCacheFiles().add(file);
         } catch (IOException e) {
             throw new RuntimeException(e);
@@ -299,6 +316,7 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
         return CompletableFuture.runAsync(
                 () -> {
                     try {
+                        batch.checkRunning();
                         StaticSiteRenderer.RenderedPage page =
                                 renderer.render(key, getSiteInfo().getHost(), this, null, batch);
                         if (page.file == null || !page.file.isFile())
@@ -350,12 +368,14 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
                 budget,
                 () -> {
                     try {
+                        batch.checkRunning();
                         batch.install(budget);
                         String version =
                                 budget == null
                                         ? getSiteVersion()
                                         : getSiteVersionWithinBudget(budget);
                         if (budget != null) budget.check();
+                        batch.checkRunning();
                         saveCacheVersion(version);
                         batch.commit();
                         return version;
@@ -376,6 +396,7 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
 
         try (var batch = new StaticPageBatch(this)) {
             while (true) {
+                batch.checkRunning();
                 List<String> pending =
                         getHandleStatusPageMap().entrySet().stream()
                                 .filter(
@@ -385,7 +406,8 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
                                 .map(Map.Entry::getKey)
                                 .collect(java.util.stream.Collectors.toList());
                 if (pending.isEmpty()) break;
-                CompletableFuture.allOf(
+                batch.await(
+                        CompletableFuture.allOf(
                                 pending.stream()
                                         .map(
                                                 key ->
@@ -394,38 +416,12 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
                                                                 renderer,
                                                                 getExecutorService(),
                                                                 batch))
-                                        .toArray(CompletableFuture[]::new))
-                        .join();
+                                        .toArray(CompletableFuture[]::new)));
             }
             if (getHandleStatusPageMap().values().stream()
                     .anyMatch(state -> state != HandleState.HANDLED))
                 throw new IllegalStateException("Static page generation is incomplete");
-            String version = publish(batch, null);
-            long usedTime = (System.currentTimeMillis() - start);
-            if (Constants.debugLoggerPrintAble()) {
-                LOGGER.info(
-                        "Generator ["
-                                + getDbCacheKey()
-                                + "] ["
-                                + version
-                                + "] "
-                                + "size "
-                                + getHandleStatusPageMap().size()
-                                + " finished in "
-                                + usedTime
-                                + "ms");
-            } else if (usedTime > Duration.ofSeconds(10).toMillis()) {
-                LOGGER.warning(
-                        "Generator ["
-                                + getDbCacheKey()
-                                + "] ["
-                                + version
-                                + "] slow size "
-                                + getHandleStatusPageMap().size()
-                                + " finished in "
-                                + usedTime
-                                + "ms");
-            }
+            publishAndLog(batch, null, start);
         } catch (Exception e) {
             throw new IllegalStateException("Static page generation failed", e);
         }
@@ -435,6 +431,7 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
     default void doFetchWithinBudget(StaticSiteRenderer renderer, StaticGenerationBudget budget)
             throws Exception {
         budget.check();
+        long start = System.currentTimeMillis();
         try (var batch = new StaticPageBatch(this)) {
             while (true) {
                 budget.check();
@@ -480,9 +477,41 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
             if (getHandleStatusPageMap().values().stream()
                     .anyMatch(state -> state != HandleState.HANDLED))
                 throw new IllegalStateException("Static page generation is incomplete");
-            publish(batch, budget);
+            publishAndLog(batch, budget, start);
         }
         budget.check();
+    }
+
+    private void publishAndLog(StaticPageBatch batch, StaticGenerationBudget budget, long start)
+            throws IOException {
+        long rendered = System.currentTimeMillis();
+        String version = publish(batch, budget);
+        long installed = batch.installedAt;
+        long finished = System.currentTimeMillis();
+        long elapsed = finished - start;
+        boolean slow = elapsed > Duration.ofSeconds(10).toMillis();
+        if (slow || Constants.debugLoggerPrintAble()) {
+            LOGGER.log(
+                    slow ? java.util.logging.Level.WARNING : java.util.logging.Level.INFO,
+                    "Generator ["
+                            + getDbCacheKey()
+                            + "] ["
+                            + version
+                            + "] "
+                            + (slow ? "slow " : "")
+                            + "size "
+                            + getHandleStatusPageMap().size()
+                            + " finished in "
+                            + elapsed
+                            + "ms"
+                            + " render="
+                            + (rendered - start)
+                            + "ms install="
+                            + (installed - rendered)
+                            + "ms version="
+                            + (finished - installed)
+                            + "ms");
+        }
     }
 
     StaticSiteType getType();

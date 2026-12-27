@@ -19,6 +19,7 @@ import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import java.sql.SQLException;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
@@ -34,6 +35,11 @@ public class CacheRefreshService {
     private final jakarta.inject.Provider<WebSiteRepository> websites;
     private final Supplier<PluginCorePlugin> pluginCore;
     private final Supplier<List<StaticSitePlugin>> staticSites;
+
+    private final Map<StaticSiteType, StaticRefreshQueue> queues =
+            Map.of(
+                    StaticSiteType.BLOG, new StaticRefreshQueue(),
+                    StaticSiteType.ADMIN, new StaticRefreshQueue());
 
     @Inject
     public CacheRefreshService(
@@ -90,33 +96,34 @@ public class CacheRefreshService {
     /** Refresh public data now, then report whether any static pages were generated. */
     public CompletableFuture<Boolean> updateCacheAsync(
             HttpRequest request, List<StaticSiteType> types) {
-        CompletableFuture<Boolean> completion = new CompletableFuture<>();
         try {
+            long start = System.currentTimeMillis();
             BaseDataInitVO data = cacheService.refreshInitData();
-            ThreadUtils.start(
+            if (types != null && types.size() == 1 && !isStaticSiteDisabled()) {
+                return enqueue(request, types.get(0), data.getVersion(), start);
+            }
+            // No site, or a combined blog + admin update: prepare the common plugin data once.
+            return CompletableFuture.supplyAsync(
                     () -> {
-                        try {
-                            completion.complete(
-                                    refreshPluginCacheData(data.getVersion() + "", request, types));
-                        } catch (Throwable error) {
-                            completion.completeExceptionally(error);
-                            if (error instanceof Error) throw (Error) error;
-                        }
-                    });
+                        notifyPluginUpdateCache(String.valueOf(data.getVersion()), request);
+                        return !isStaticSiteDisabled() && refreshStaticSiteCache(request, types);
+                    },
+                    ThreadUtils::start);
         } catch (RuntimeException error) {
-            completion.completeExceptionally(error);
+            return CompletableFuture.failedFuture(error);
         }
-        return completion;
     }
 
-    /**
-     * Refreshes cache data synchronously for callers that need to report the actual completion
-     * result.
-     */
-    public void updateCacheSynchronouslyOrThrow(
-            HttpRequest request, List<StaticSiteType> staticSiteTypeList) {
-        BaseDataInitVO initVO = cacheService.refreshInitData();
-        refreshPluginCacheData(initVO.getVersion() + "", request, staticSiteTypeList);
+    /** Refresh public data immediately and wait for the run covering this change. */
+    public void updateCacheSynchronouslyOrThrow(HttpRequest request, List<StaticSiteType> types) {
+        long start = System.currentTimeMillis();
+        BaseDataInitVO data = cacheService.refreshInitData();
+        if (types != null && types.size() == 1 && !isStaticSiteDisabled()) {
+            await(enqueue(request, types.get(0), data.getVersion(), start));
+        } else {
+            notifyPluginUpdateCache(String.valueOf(data.getVersion()), request);
+            if (!isStaticSiteDisabled()) refreshStaticSiteCache(request, types);
+        }
     }
 
     /**
@@ -157,51 +164,64 @@ public class CacheRefreshService {
         if (isStaticSiteDisabled()) return;
         for (StaticSitePlugin site : staticSites.get()) {
             if (!types.contains(site.getType())) continue;
-            budget.check();
-            if (!site.startWithinBudget(budget))
-                throw new IllegalStateException("Static page generation failed");
-            budget.check();
-            String version = site.getSiteVersionWithinBudget(budget);
-            if (plugins != null
-                    && !plugins.refreshCacheWithinBudget(
-                            version, executionId, actorId, budget.remainingMillis())) {
-                throw new IllegalStateException("Static page delivery failed");
-            }
-            while (true) {
-                budget.check();
-                long remaining = budget.remainingMillis();
-                if (site.isSynchronizedWithinBudget(request.getScheme(), remaining)) {
-                    budget.check();
-                    websites.get().updateByKV(site.getDbCacheKey(), version);
-                    break;
-                }
-                Thread.sleep(Math.min(250, remaining));
-            }
+            queues.get(site.getType())
+                    .withinBudget(
+                            budget,
+                            () -> {
+                                deliverWithinBudget(site, plugins, request, budget);
+                                return null;
+                            });
         }
         budget.check();
     }
 
-    private void notifyPluginUpdateCache(String cacheVersion, HttpRequest request) {
-        // 启动插件
-        PluginCorePlugin pluginCorePlugin = pluginCore.get();
-        if (Objects.nonNull(pluginCorePlugin) && !pluginCorePlugin.isStarted()) {
-            pluginCorePlugin.start();
+    private void deliverWithinBudget(
+            StaticSitePlugin site,
+            PluginCorePlugin plugins,
+            HttpRequest request,
+            StaticGenerationBudget budget)
+            throws Exception {
+        budget.check();
+        if (!site.startWithinBudget(budget))
+            throw new IllegalStateException("Static page generation failed");
+        budget.check();
+        String version = site.deliveryVersionWithinBudget(budget);
+        if (plugins != null
+                && !plugins.refreshCacheWithinBudget(
+                        version,
+                        budget.executionId(),
+                        budget.actorId(),
+                        budget.remainingMillis())) {
+            throw new IllegalStateException("Static page delivery failed");
         }
-        // plugin cache
-        if (Objects.nonNull(pluginCorePlugin)) {
-            pluginCorePlugin.refreshCache(cacheVersion, request);
+        while (true) {
+            budget.check();
+            long remaining = budget.remainingMillis();
+            if (site.isSynchronizedWithinBudget(request.getScheme(), remaining)) {
+                budget.check();
+                websites.get().updateByKV(site.getDbCacheKey(), version);
+                break;
+            }
+            Thread.sleep(Math.min(250, remaining));
         }
     }
 
-    private void waitStaticSiteCacheSync(HttpRequest request, StaticSitePlugin staticSitePlugin) {
-        // 启动插件
-        String version = staticSitePlugin.getSiteVersion();
-        notifyPluginUpdateCache(version, request);
+    private boolean notifyPluginUpdateCache(String cacheVersion, HttpRequest request) {
+        if (Thread.currentThread().isInterrupted()) throw new CancellationException();
+        PluginCorePlugin plugins = pluginCore.get();
+        if (plugins == null) return true;
+        if (!plugins.isStarted() && !plugins.start()) return false;
+        return plugins.refreshCache(cacheVersion, request);
+    }
+
+    private void waitStaticSiteCacheSync(
+            HttpRequest request, StaticSitePlugin staticSitePlugin, String version)
+            throws InterruptedException {
         for (; ; ) {
             if (Thread.currentThread().isInterrupted()) throw new CancellationException();
             if (staticSitePlugin.isSynchronized(request.getScheme())) {
                 if (Thread.currentThread().isInterrupted()) throw new CancellationException();
-                if (!version.equals(staticSitePlugin.getSiteVersion()))
+                if (!version.equals(staticSitePlugin.deliveryVersion()))
                     throw new IllegalStateException("Static site version changed during delivery");
                 try {
                     websites.get().updateByKV(staticSitePlugin.getDbCacheKey(), version);
@@ -213,12 +233,7 @@ public class CacheRefreshService {
                 }
                 return;
             }
-            try {
-                Thread.sleep(1000);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new RuntimeException(e);
-            }
+            Thread.sleep(1000);
         }
     }
 
@@ -226,52 +241,89 @@ public class CacheRefreshService {
         if (siteTypes == null || siteTypes.isEmpty()) {
             return false;
         }
-        List<StaticSitePlugin> staticSitePlugins =
-                staticSites.get().stream()
-                        .filter(e -> siteTypes.contains(e.getType()))
+        List<CompletableFuture<Boolean>> tasks =
+                siteTypes.stream()
+                        .distinct()
+                        .map(type -> enqueue(request, type, null, System.currentTimeMillis()))
                         .collect(Collectors.toList());
-        if (staticSitePlugins.isEmpty()) {
-            return false;
-        }
-        ExecutorService executorService = ThreadUtils.newFixedThreadPool(staticSitePlugins.size());
         try {
-            CompletableFuture.allOf(
-                            staticSitePlugins.stream()
-                                    .map(
-                                            staticSitePlugin -> {
-                                                return CompletableFuture.runAsync(
-                                                        () -> {
-                                                            if (!staticSitePlugin.start())
-                                                                throw new IllegalStateException(
-                                                                        "Static generation rejected");
-                                                            if (Thread.currentThread()
-                                                                    .isInterrupted())
-                                                                throw new CancellationException();
-                                                            notifyPluginUpdateCache(
-                                                                    staticSitePlugin
-                                                                            .getSiteVersion(),
-                                                                    request);
-                                                            waitStaticSiteCacheSync(
-                                                                    request, staticSitePlugin);
-                                                        },
-                                                        executorService);
-                                            })
-                                    .toArray(CompletableFuture[]::new))
-                    .get(getSyncTimeout(), TimeUnit.SECONDS);
-            return true;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new RuntimeException(e);
-        } catch (ExecutionException | TimeoutException e) {
-            throw new RuntimeException(e);
+            await(CompletableFuture.allOf(tasks.toArray(new CompletableFuture<?>[0])));
+            return tasks.stream().anyMatch(CompletableFuture::join);
         } finally {
-            executorService.shutdownNow();
+            tasks.forEach(task -> task.cancel(true));
         }
     }
 
-    private boolean refreshPluginCacheData(
-            String cacheVersion, HttpRequest request, List<StaticSiteType> staticSiteTypeList) {
-        notifyPluginUpdateCache(cacheVersion, request);
-        return !isStaticSiteDisabled() && refreshStaticSiteCache(request, staticSiteTypeList);
+    private CompletableFuture<Boolean> enqueue(
+            HttpRequest request, StaticSiteType type, Long version, long start) {
+        long queued = System.currentTimeMillis();
+        return queues.get(type)
+                .submit(
+                        version,
+                        () -> generateAndSync(request, type, version, start, queued),
+                        TimeUnit.SECONDS.toMillis(getSyncTimeout()));
+    }
+
+    private boolean generateAndSync(
+            HttpRequest request, StaticSiteType type, Long dataVersion, long start, long queued)
+            throws InterruptedException {
+        long acquired = System.currentTimeMillis();
+        if (dataVersion != null) {
+            if (!notifyPluginUpdateCache(String.valueOf(dataVersion), request))
+                throw new IllegalStateException("Plugin cache refresh failed");
+            if (isStaticSiteDisabled()) return false;
+        }
+        boolean generated = false;
+        for (StaticSitePlugin site : staticSites.get()) {
+            if (site.getType() != type) continue;
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            long prepared = System.currentTimeMillis();
+            if (!site.start()) throw new IllegalStateException("Static generation rejected");
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            long rendered = System.currentTimeMillis();
+            String version = site.deliveryVersion();
+            if (!notifyPluginUpdateCache(version, request))
+                throw new IllegalStateException("Static page delivery failed");
+            long notified = System.currentTimeMillis();
+            waitStaticSiteCacheSync(request, site, version);
+            long finished = System.currentTimeMillis();
+            boolean slow = finished - start > 10000;
+            if (slow || Constants.debugLoggerPrintAble()) {
+                LOGGER.log(
+                        slow ? Level.WARNING : Level.INFO,
+                        "Static delivery ["
+                                + type
+                                + "] ["
+                                + version
+                                + "]"
+                                + " data="
+                                + (queued - start)
+                                + "ms queue="
+                                + (acquired - queued)
+                                + "ms prepare="
+                                + (prepared - acquired)
+                                + "ms generate="
+                                + (rendered - prepared)
+                                + "ms notify="
+                                + (notified - rendered)
+                                + "ms sync="
+                                + (finished - notified)
+                                + "ms");
+            }
+            generated = true;
+        }
+        return generated;
+    }
+
+    private static void await(CompletableFuture<?> task) {
+        try {
+            task.get();
+        } catch (InterruptedException interrupted) {
+            task.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(interrupted);
+        } catch (ExecutionException failure) {
+            throw new RuntimeException(failure);
+        }
     }
 }

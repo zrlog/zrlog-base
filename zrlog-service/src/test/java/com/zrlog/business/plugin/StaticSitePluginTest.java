@@ -401,6 +401,59 @@ public class StaticSitePluginTest {
     }
 
     @Test
+    public void interruptedExportDrainsWritersAndRejectsLatePagesBeforeCleanup() throws Exception {
+        var plugin = new TestStaticSitePlugin();
+        withSite(
+                plugin,
+                true,
+                "blog.example.com",
+                () -> {
+                    var original = plugin.getCacheFile("/index.html");
+                    try (var batch = new StaticPageBatch(plugin)) {
+                        Files.writeString(original.toPath(), "previous");
+                        var staged = batch.stage(original);
+                        Files.writeString(staged.toPath(), "new");
+                        var writer = new java.util.concurrent.CompletableFuture<Void>();
+                        var result =
+                                new java.util.concurrent.FutureTask<Boolean>(
+                                        () -> {
+                                            Thread.currentThread().interrupt();
+                                            try {
+                                                batch.await(writer);
+                                                return false;
+                                            } catch (InterruptedException interrupted) {
+                                                return Thread.currentThread().isInterrupted();
+                                            }
+                                        });
+                        new Thread(result).start();
+                        try {
+                            long end =
+                                    System.nanoTime()
+                                            + java.util.concurrent.TimeUnit.SECONDS.toNanos(3);
+                            while (System.nanoTime() < end) {
+                                try {
+                                    batch.checkRunning();
+                                } catch (java.util.concurrent.CancellationException cancelled) {
+                                    break;
+                                }
+                                Thread.sleep(1);
+                            }
+                            assertThrows(
+                                    java.util.concurrent.CancellationException.class,
+                                    () -> batch.stage(plugin.getCacheFile("/late.html")));
+                            assertFalse(result.isDone());
+                            assertTrue(staged.exists());
+                        } finally {
+                            writer.complete(null);
+                        }
+                        assertTrue(result.get(3, java.util.concurrent.TimeUnit.SECONDS));
+                    }
+                    assertEquals("previous", Files.readString(original.toPath()));
+                    assertFalse(plugin.getCacheFile("/late.html").exists());
+                });
+    }
+
+    @Test
     public void failedBatchInstallRestoresOldPagesAndRemovesPartialAdditions() throws Exception {
         TestStaticSitePlugin plugin = new TestStaticSitePlugin();
         withSite(

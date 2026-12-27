@@ -45,6 +45,7 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     private final List<File> cacheFiles = new CopyOnWriteArrayList<>();
     private final String favicon = "/favicon.ico";
     private final Supplier<String> sharedVisibility;
+    private volatile String publishedVersion;
     private final PublicPageCache pages = new PublicPageCache();
     // Both generators hold the existing generation lock, including final installation.
     private Object batchGeneration;
@@ -58,7 +59,24 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
     public String publishPages(
             Map<Path, Path> staged, StaticGenerationBudget budget, Publication publication)
             throws IOException {
-        return pages.publish(batchGeneration, staged, budget, publication);
+        String version = pages.publish(batchGeneration, staged, budget, publication);
+        publishedVersion = version;
+        return version;
+    }
+
+    @Override
+    public String deliveryVersion() {
+        String version = publishedVersion;
+        return version == null ? StaticSitePlugin.super.deliveryVersion() : version;
+    }
+
+    @Override
+    public String deliveryVersionWithinBudget(StaticGenerationBudget budget) throws IOException {
+        budget.check();
+        String version = publishedVersion;
+        return version == null
+                ? StaticSitePlugin.super.deliveryVersionWithinBudget(budget)
+                : version;
     }
 
     @Override
@@ -279,8 +297,14 @@ public class BlogPageStaticSitePlugin extends BaseLockObject implements StaticSi
 
     @Override
     public boolean start() {
-        lock.lock();
         try {
+            lock.lockInterruptibly();
+        } catch (InterruptedException interrupted) {
+            Thread.currentThread().interrupt();
+            throw new CancellationException("Static generation interrupted");
+        }
+        try {
+            if (Thread.currentThread().isInterrupted()) throw new CancellationException();
             cacheFiles.clear();
             doGenerator();
         } finally {

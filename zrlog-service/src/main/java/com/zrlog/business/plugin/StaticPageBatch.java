@@ -10,14 +10,38 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 
 /** Keep the previous pages visible until every render and link traversal has succeeded. */
 final class StaticPageBatch implements AutoCloseable {
+    final StaticRenderContext context = new StaticRenderContext();
     private final Map<Path, Path> staged = new LinkedHashMap<>();
     private final Map<Path, Path> previous = new LinkedHashMap<>();
     private final Path directory;
     private final StaticSitePlugin plugin;
+    private volatile boolean cancelled;
     private boolean committed;
+    long installedAt;
+
+    void checkRunning() {
+        if (cancelled || Thread.currentThread().isInterrupted())
+            throw new CancellationException("Static generation interrupted");
+    }
+
+    void await(CompletableFuture<Void> pages) throws ExecutionException, InterruptedException {
+        try {
+            pages.get();
+        } catch (InterruptedException interrupted) {
+            // Stop queued pages and let in-flight writers close before removing the staging
+            // directory.
+            cancelled = true;
+            pages.exceptionally(failure -> null).join();
+            Thread.currentThread().interrupt();
+            throw interrupted;
+        }
+    }
 
     StaticPageBatch(StaticSitePlugin plugin) throws IOException {
         this.plugin = plugin;
@@ -27,6 +51,7 @@ final class StaticPageBatch implements AutoCloseable {
     }
 
     synchronized File stage(File destination) {
+        checkRunning();
         Path target = destination.toPath().toAbsolutePath().normalize();
         Path path = directory.resolve("page-" + staged.size() + "-" + target.getFileName());
         if (staged.putIfAbsent(target, path) != null)
@@ -63,12 +88,14 @@ final class StaticPageBatch implements AutoCloseable {
         staged.keySet().forEach(path -> files.add(path.toFile()));
         plugin.getCacheFiles().addAll(files);
         for (Path old : plugin.publishedPages()) {
+            checkRunning();
             if (budget != null) budget.check();
             if (staged.containsKey(old) || !Files.isRegularFile(old)) continue;
             Path backup = directory.resolve("previous-" + previous.size());
             Files.move(old, backup, ATOMIC_MOVE);
             previous.put(old, backup);
         }
+        installedAt = System.currentTimeMillis();
     }
 
     void commit() {

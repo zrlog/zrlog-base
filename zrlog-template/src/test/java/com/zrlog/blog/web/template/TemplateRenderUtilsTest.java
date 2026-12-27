@@ -4,11 +4,14 @@ import static org.junit.Assert.*;
 
 import com.hibegin.http.server.api.HttpRequest;
 import com.hibegin.http.server.util.PathUtil;
+import com.zrlog.blog.web.util.WebTools;
 import com.zrlog.business.service.TemplateInfoHelper;
 import com.zrlog.business.template.HtmlTemplateProcessor;
 import com.zrlog.business.template.util.TemplateDownloadUtils;
 import com.zrlog.common.CacheService;
+import com.zrlog.common.Constants;
 import com.zrlog.common.cache.dto.LogNavDTO;
+import com.zrlog.common.cache.dto.TagDTO;
 import com.zrlog.common.cache.vo.BaseDataInitVO;
 import com.zrlog.common.exception.ArgsException;
 import com.zrlog.data.dto.ArticleDetailDTO;
@@ -249,6 +252,45 @@ public class TemplateRenderUtilsTest {
                                     throw new AssertionError(method.getName());
                             }
                         });
+    }
+
+    @Test
+    public void exportReusesEncodedLinksAndIsolatesPageMutations() {
+        var source = new BaseDataInitVO();
+        var home = new LogNavDTO();
+        home.setUrl("/");
+        source.setLogNavs(List.of(home));
+        var tag = new TagDTO();
+        tag.setText("像素 游戏");
+        tag.setId(1L);
+        tag.setCount(12L);
+        tag.setKeycode(3L);
+        source.setTags(List.of(tag));
+        var first = request("/blog", "example.com", "/");
+        var second = request("/blog", "example.com", "/article.html");
+        var snapshot = new StaticPageData(source);
+        var tags = snapshot.tags(first, ".html");
+        String url = tags.get(0).getUrl();
+        assertEquals(
+                WebTools.buildEncodedUrl(first, Constants.getArticleUri() + "tag/像素 游戏.html"), url);
+        tags.get(0).setText("modified");
+        tags.get(0).setUrl("modified");
+        tag.setText("next export");
+        var copy = snapshot.tags(second, ".html").get(0);
+        assertSame(url, copy.getUrl());
+        assertEquals("像素 游戏", copy.getText());
+        assertEquals(tag.getId(), copy.getId());
+        assertEquals(tag.getCount(), copy.getCount());
+        assertEquals(tag.getKeycode(), copy.getKeycode());
+        assertNotEquals(url, snapshot.tags(second, "").get(0).getUrl());
+        assertNotEquals(
+                url, snapshot.tags(request("/", "example.com", "/"), ".html").get(0).getUrl());
+        var page = snapshot.copy();
+        TemplateRenderUtils.fullNavBar(first, ".html", page);
+        assertTrue(page.getLogNavs().get(0).getCurrent());
+        assertEquals("/", snapshot.copy().getLogNavs().get(0).getUrl());
+        assertEquals(
+                "next export", new StaticPageData(source).tags(first, ".html").get(0).getText());
     }
 
     @Test

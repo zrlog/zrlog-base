@@ -13,6 +13,7 @@ import com.zrlog.blog.web.template.vo.ArticleListPageVO;
 import com.zrlog.blog.web.template.vo.BasePageInfo;
 import com.zrlog.blog.web.template.vo.NotFindPageVO;
 import com.zrlog.blog.web.util.WebTools;
+import com.zrlog.business.plugin.StaticRenderContext;
 import com.zrlog.business.plugin.StaticSitePlugin;
 import com.zrlog.business.template.util.TemplateDownloadUtils;
 import com.zrlog.common.CacheService;
@@ -71,10 +72,9 @@ public class TemplateRenderUtils {
         return url;
     }
 
-    private static BasePageInfo buildBasePageInfo(HttpRequest request, CacheService cacheService) {
+    private static BasePageInfo buildBasePageInfo(
+            HttpRequest request, BaseDataInitVO baseDataInitVO) {
         ArticleDetailDTO log = (ArticleDetailDTO) request.getAttr().get("log");
-        BaseDataInitVO baseDataInitVO =
-                BeanUtil.convert(cacheService.getInitData(), BaseDataInitVO.class);
         if (Objects.nonNull(log)) {
             return new ArticleDetailPageVO(log, baseDataInitVO);
         }
@@ -94,8 +94,19 @@ public class TemplateRenderUtils {
                         request,
                         cacheService.getPublicWebSiteInfo().getTemplate(),
                         templateDownloadPlugin);
+        StaticRenderContext batch = StaticRenderContext.from(request);
+        StaticPageData snapshot =
+                batch == null
+                        ? null
+                        : batch.resource(
+                                StaticPageData.class,
+                                () -> new StaticPageData(cacheService.getInitData()));
+        BaseDataInitVO init =
+                snapshot == null
+                        ? BeanUtil.convert(cacheService.getInitData(), BaseDataInitVO.class)
+                        : snapshot.copy();
         return templateInfo(
-                request, cacheService, templatePath, buildBasePageInfo(request, cacheService));
+                request, cacheService, templatePath, buildBasePageInfo(request, init), snapshot);
     }
 
     private static BaseDataInitVO previewData(CacheService cacheService, String templatePath) {
@@ -112,7 +123,7 @@ public class TemplateRenderUtils {
         String templatePath = cacheService.getPublicWebSiteInfo().getTemplate();
         ArticleDetailPageVO page =
                 new ArticleDetailPageVO(snapshot, previewData(cacheService, templatePath));
-        return templateInfo(request, cacheService, templatePath, page);
+        return templateInfo(request, cacheService, templatePath, page, null);
     }
 
     public static ArticleListPageVO homePreviewInfo(
@@ -122,13 +133,17 @@ public class TemplateRenderUtils {
             PageData<ArticleBasicDTO> data,
             Map<String, Object> settings) {
         var page = new ArticleListPageVO(data, previewData(cacheService, templatePath));
-        templateInfo(request, cacheService, templatePath, page);
+        templateInfo(request, cacheService, templatePath, page, null);
         page.get_res().putAll(settings);
         return page;
     }
 
     private static <T extends BasePageInfo> T templateInfo(
-            HttpRequest request, CacheService cacheService, String templatePath, T basePageInfo) {
+            HttpRequest request,
+            CacheService cacheService,
+            String templatePath,
+            T basePageInfo,
+            StaticPageData snapshot) {
         I18nVO i18nInfo =
                 I18nUtil.addToRequestWithTemplatePath(
                         templatePath, request, cacheService.getPublicWebSiteInfo().getLanguage());
@@ -140,11 +155,12 @@ public class TemplateRenderUtils {
         if (messages != null) res.putAll(messages);
         res.putAll(cacheService.getTemplateConfigMapWithCache(templatePath));
         basePageInfo.set_res(res);
-        fillInfo(request, basePageInfo);
+        fillInfo(request, basePageInfo, snapshot);
         return basePageInfo;
     }
 
-    private static void fillInfo(HttpRequest request, BasePageInfo basePageInfo) {
+    private static void fillInfo(
+            HttpRequest request, BasePageInfo basePageInfo, StaticPageData snapshot) {
         boolean staticBlog = BaseStaticSitePlugin.isStaticPluginRequest(request);
         String suffix =
                 StaticSitePlugin.getSuffix(
@@ -156,7 +172,11 @@ public class TemplateRenderUtils {
         PublicWebSiteInfo webSite = basePageInfo.getWebs();
         setUrlInfo(request, staticBlog, webSite, basePageInfo);
         staticHtml(request, basePageInfo);
-        fillTags(suffix, request, basePageInfo.getInit().getTags());
+        if (snapshot == null) {
+            fillTags(suffix, request, basePageInfo.getInit().getTags());
+        } else {
+            basePageInfo.getInit().setTags(snapshot.tags(request, suffix));
+        }
         fillType(suffix, basePageInfo.getInit().getTypes(), request, basePageInfo);
         fullNavBar(request, suffix, basePageInfo.getInit());
         basePageInfo

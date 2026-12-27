@@ -28,7 +28,6 @@ import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.locks.Lock;
 import java.util.function.BooleanSupplier;
 import java.util.logging.Logger;
 
@@ -38,8 +37,12 @@ public class CacheServiceImpl implements CacheService {
 
     private static final long VISIBILITY_INTERVAL = TimeUnit.MINUTES.toNanos(5);
     private final AtomicLong version;
+    // Only snapshots loaded by this process cover local writes.
+    private volatile long loadedVersion;
+    // Guarded by this. Ordinary refreshes can share a read, withdrawals must fence it out.
+    private long invalidatedVersion;
     private final BooleanSupplier installed;
-    private final Lock lock;
+    private final DistributedLock lock;
     private final jakarta.inject.Provider<WebSiteRepository> websites;
     private final jakarta.inject.Provider<TypeRepository> types;
     private final jakarta.inject.Provider<TagRepository> tags;
@@ -158,11 +161,12 @@ public class CacheServiceImpl implements CacheService {
 
     @Override
     public synchronized void invalidatePublicArticles() {
-        version.incrementAndGet();
+        invalidatedVersion = version.incrementAndGet();
         discardArticles();
     }
 
     private void discardArticles() {
+        loadedVersion = 0;
         cachedVisibility = null;
         if (cacheInit != null) cacheInit = cacheInit.withoutArticles();
     }
@@ -183,44 +187,53 @@ public class CacheServiceImpl implements CacheService {
         return current;
     }
 
+    // Called while holding this monitor, together with the snapshot update it protects.
+    private void checkVisibility(long loadingVersion) {
+        if (loadingVersion < invalidatedVersion)
+            throw new IllegalStateException("Article visibility changed during refresh");
+    }
+
     private BaseDataInitVO getInitData(boolean cleanAble) {
         long expectVersion = getUpdateVersion(cleanAble);
         if (!cleanAble && Objects.nonNull(cacheInit)) {
             return cacheInit;
         }
         try {
-            try {
-                boolean locked = lock.tryLock(2, TimeUnit.MINUTES);
-                if (!locked) {
-                    LOGGER.warning("RefreshInitDataCache [" + version.get() + "] get lock missing");
-                }
-            } catch (InterruptedException e) {
-                throw new DAOException(e);
+            if (!lock.tryLock(2, TimeUnit.MINUTES, () -> loadedVersion >= expectVersion)) {
+                if (loadedVersion >= expectVersion) return cacheInit;
+                throw new IllegalStateException("Timed out waiting for the data refresh lock");
             }
-            if (!Objects.equals(version.get(), expectVersion)) {
-                if (Constants.debugLoggerPrintAble()) {
-                    LOGGER.info("Version skip " + version.get() + " -> " + expectVersion);
-                }
-                return cacheInit;
-            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DAOException(e);
+        }
+        try {
+            // The first lock holder reads for all writes already requested. Skip only when
+            // another reader actually loaded this version, never just because one is waiting.
+            if (loadedVersion >= expectVersion) return cacheInit;
+            long loadingVersion = version.get();
             long start = System.currentTimeMillis();
             ExecutorService executor = ThreadUtils.newFixedThreadPool(10);
             try {
                 String visibility = readVisibility();
                 synchronized (this) {
-                    if (version.get() != expectVersion) return cacheInit;
+                    checkVisibility(loadingVersion);
                     if (!visibility.equals(cachedVisibility)) discardArticles();
                 }
                 BaseDataInitVO refreshed = baseData.queryCacheInit(executor);
-                refreshed.setVersion(expectVersion);
+                refreshed.setVersion(loadingVersion);
                 synchronized (this) {
-                    if (version.get() != expectVersion) return cacheInit;
+                    checkVisibility(loadingVersion);
                     cacheInit = refreshed;
                     cachedVisibility = visibility;
                     nextVisibilityCheck.set(System.nanoTime() + VISIBILITY_INTERVAL);
                 }
                 if (!websiteCache.putInitData(refreshed, visibility)) {
                     LOGGER.severe("Save base data cache failed");
+                }
+                synchronized (this) {
+                    checkVisibility(loadingVersion);
+                    loadedVersion = loadingVersion;
                 }
             } finally {
                 executor.shutdown();

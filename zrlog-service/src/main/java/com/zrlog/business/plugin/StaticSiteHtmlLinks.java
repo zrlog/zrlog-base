@@ -5,8 +5,6 @@ import java.io.IOException;
 import java.util.Map;
 import java.util.Objects;
 import org.jsoup.Jsoup;
-import org.jsoup.nodes.Document;
-import org.jsoup.select.Elements;
 
 final class StaticSiteHtmlLinks {
 
@@ -20,18 +18,12 @@ final class StaticSiteHtmlLinks {
                 || file.getName().endsWith(".css")) {
             return;
         }
-        Document document = Jsoup.parse(file);
-        Elements links = document.select("a");
-        links.forEach(
-                element -> {
-                    String uri = normalizeHref(element.attr("href"), blogHost);
-                    if (pageMap.containsKey(uri)) {
-                        return;
-                    }
-                    if (uri.startsWith("/") && uri.endsWith(".html")) {
-                        pageMap.put(uri, StaticSitePlugin.HandleState.NEW);
-                    }
-                });
+        for (var link : Jsoup.parse(file).getElementsByTag("a")) {
+            String uri = normalizeHref(link.attr("href"), blogHost);
+            if (uri.startsWith("/") && uri.endsWith(".html")) {
+                pageMap.putIfAbsent(uri, StaticSitePlugin.HandleState.NEW);
+            }
+        }
     }
 
     static String normalizeHref(String href, String blogHost) {
@@ -41,7 +33,8 @@ final class StaticSiteHtmlLinks {
         if (href.startsWith("javascript:;")) {
             return "";
         }
-        String uri = href.split("#")[0];
+        int fragment = href.indexOf('#');
+        String uri = fragment < 0 ? href : href.substring(0, fragment);
         if (uri.isEmpty()) {
             return "";
         }

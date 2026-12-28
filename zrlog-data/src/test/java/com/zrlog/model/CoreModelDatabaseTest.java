@@ -12,9 +12,11 @@ import com.zrlog.data.dto.VisitorCommentDTO;
 import com.zrlog.data.repository.*;
 import com.zrlog.test.support.ZrLogTestDatabase;
 import com.zrlog.test.support.ZrLogTestDatabase.DatabaseType;
+import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.text.SimpleDateFormat;
 import java.util.*;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -340,6 +342,86 @@ public class CoreModelDatabaseTest {
     }
 
     @Test
+    public void sparseTagPagesAvoidCountingButFullAndOutOfRangePagesKeepExactTotals()
+            throws Exception {
+        try (ZrLogTestDatabase db = ZrLogTestDatabase.open(databaseType)) {
+            seedContent(db);
+            var counts = new AtomicInteger();
+            var logs =
+                    new LogRepository(db.dataSource()) {
+                        @Override
+                        public Object queryFirstObj(String sql, Object... params)
+                                throws SQLException {
+                            if (sql.startsWith("select count(*)")) counts.incrementAndGet();
+                            return super.queryFirstObj(sql, params);
+                        }
+                    };
+            PageData<ArticleBasicDTO> sparse = logs.findByTag(1, 10, "java");
+            assertEquals(List.of(2L, 1L), articleIds(sparse));
+            assertEquals(2L, sparse.getTotalElements());
+            assertEquals(Long.valueOf(1), sparse.getPage());
+            assertEquals(Long.valueOf(10), sparse.getSize());
+            assertEquals(List.of(), sparse.getSort());
+            assertEquals(0L, logs.findByTag(1, 10, "missing").getTotalElements());
+            assertEquals(0L, logs.findByTag(1, 10, "draft").getTotalElements());
+            assertEquals(0, counts.get());
+
+            assertEquals(2L, logs.findByTag(1, 2, "java").getTotalElements());
+            assertEquals(1, counts.get());
+            PageData<ArticleBasicDTO> first = logs.findByTag(1, 1, "java");
+            assertEquals(2L, first.getTotalElements());
+            assertEquals(List.of(2L), articleIds(first));
+            assertEquals(List.of(1L), articleIds(logs.findByTag(2, 1, "java")));
+            assertEquals(3, counts.get());
+            PageData<ArticleBasicDTO> beyond = logs.findByTag(3, 1, "java");
+            assertTrue(beyond.getRows().isEmpty());
+            assertEquals(2L, beyond.getTotalElements());
+            assertEquals(4, counts.get());
+            PageData<ArticleBasicDTO> countOnly = logs.findByTag(1, 0, "java");
+            assertTrue(countOnly.getRows().isEmpty());
+            assertEquals(2L, countOnly.getTotalElements());
+            assertEquals(5, counts.get());
+
+            insertArticle(
+                    db,
+                    4,
+                    "fourth",
+                    "Fourth",
+                    "Body",
+                    "other,java,more",
+                    "2026-02-02 10:00:00",
+                    0,
+                    false,
+                    false);
+            PageData<ArticleBasicDTO> last = logs.findByTag(2, 2, "java");
+            assertEquals(List.of(1L), articleIds(last));
+            assertEquals(3L, last.getTotalElements());
+            assertEquals(List.of(4L, 1L), articleIds(logs.findByTag(1, 10, "jav_")));
+            assertEquals(5, counts.get());
+        }
+    }
+
+    @Test
+    public void onlyH2AvoidsTheDerivedTableForVisitorPages() throws Exception {
+        try (ZrLogTestDatabase db = ZrLogTestDatabase.open(databaseType)) {
+            seedContent(db);
+            var logs =
+                    new LogRepository(db.dataSource()) {
+                        @Override
+                        public <T> List<T> queryList(String sql, Class<T> type, Object... params)
+                                throws SQLException {
+                            // Repeatedly preparing derived tables on H2 retains a plan per page.
+                            assertEquals(
+                                    databaseType != DatabaseType.H2, sql.contains("from (select"));
+                            return super.queryList(sql, type, params);
+                        }
+                    };
+            assertEquals(List.of(1L), articleIds(logs.findByTag(2, 1, "java")));
+            assertEquals(List.of(2L, 1L), articleIds(logs.visitorFind(page(), null)));
+        }
+    }
+
+    @Test
     public void publicListsPreserveCountOnlyAndUnpagedRequests() throws Exception {
         try (ZrLogTestDatabase db = ZrLogTestDatabase.open(databaseType)) {
             seedContent(db);
@@ -370,6 +452,12 @@ public class CoreModelDatabaseTest {
             assertEquals(Collections.singletonList(1L), articleIds(data));
             assertEquals(Long.valueOf(1), data.getRows().get(0).getCommentSize());
             assertEquals(2L, logs.getVisitorCount());
+            var queries = new AtomicInteger();
+            db.afterWebApiQuery((sql, params) -> queries.incrementAndGet());
+            PageData<ArticleBasicDTO> tags = logs.findByTag(1, 10, "java");
+            assertEquals(List.of(2L, 1L), articleIds(tags));
+            assertEquals(2L, tags.getTotalElements());
+            assertEquals(1, queries.get());
         }
     }
 

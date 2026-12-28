@@ -20,6 +20,7 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Lock;
@@ -298,11 +299,18 @@ public interface StaticSitePlugin extends BaseStaticSitePlugin {
     Lock getParseLock();
 
     private void doParseHtml(File file) throws IOException {
-        getParseLock().lock();
+        Map<String, HandleState> pages = getHandleStatusPageMap();
+        // Each worker owns its staged file. Only link registration crosses worker boundaries.
+        if (pages instanceof ConcurrentMap) {
+            StaticSiteHtmlLinks.parseInto(file, getSiteInfo().getHost(), pages);
+            return;
+        }
+        Lock lock = getParseLock();
+        lock.lock();
         try {
-            StaticSiteHtmlLinks.parseInto(file, getSiteInfo().getHost(), getHandleStatusPageMap());
+            StaticSiteHtmlLinks.parseInto(file, getSiteInfo().getHost(), pages);
         } finally {
-            getParseLock().unlock();
+            lock.unlock();
         }
     }
 
